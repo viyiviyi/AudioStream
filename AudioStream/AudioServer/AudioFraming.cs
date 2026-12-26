@@ -20,7 +20,13 @@ namespace AudioStream.AudioServer
         Text = 2,
 
         /// <summary>音频格式描述（二进制），点单之后由被拉取侧回一条。</summary>
-        WaveFormat = 3
+        WaveFormat = 3,
+
+        /// <summary>
+        /// 无损压缩后的 PCM 数据（编码格式见 AudioCompression.cs）。只有在对端用 /Codec/1
+        /// 声明支持之后才会出现；不支持或压缩后没变小的块仍然走 Audio 原始帧。
+        /// </summary>
+        AudioCompressed = 4
     }
 
     /// <summary>

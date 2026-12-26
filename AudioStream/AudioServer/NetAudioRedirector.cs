@@ -125,6 +125,9 @@ namespace AudioStream.AudioServer
                 frameReader = new FrameReader(readStream);
                 // 报上本机身份并核对对端：这一步会把「自己拉自己」挡在门外
                 Handshake();
+                // 声明本端支持无损压缩帧。旧版对端不认识这条命令会忽略它、继续发原始 PCM；
+                // 本端读循环按帧类型区分，两种都能收。
+                SendText("/Codec/1");
                 // 获取远程设备的音频编码
                 waveFormat = GetWaveFormatExtensible(sourceDeviceID, sourceDeviceName);
 
@@ -172,6 +175,7 @@ namespace AudioStream.AudioServer
                     var reader = frameReader;
                     var playback = group;
                     var buffer = audioBuffer;
+                    var decoder = new PcmDecoder();
                     try
                     {
                         while (isRun)
@@ -186,9 +190,23 @@ namespace AudioStream.AudioServer
                                 // 以前这里靠「这一包不超过 32 字节」来认它，猜错的代价是吃掉音频字节。
                                 continue;
                             }
-                            if (kind != FrameKind.Audio || count <= 0) continue;
-
-                            buffer.Write(reader.Buffer, 0, count);
+                            if (count <= 0) continue;
+                            if (kind == FrameKind.Audio)
+                            {
+                                // 旧版对端或者压不动的块：原始 PCM 直接进缓冲
+                                buffer.Write(reader.Buffer, 0, count);
+                            }
+                            else if (kind == FrameKind.AudioCompressed)
+                            {
+                                // 无损压缩帧：解回与采集端逐字节相同的 PCM，再走同一条播放路径
+                                int pcmLength;
+                                var pcm = decoder.Decode(reader.Buffer, 0, count, out pcmLength);
+                                if (pcmLength > 0) buffer.Write(pcm, 0, pcmLength);
+                            }
+                            else
+                            {
+                                continue;
+                            }
                             // 各块声卡自己看游标里有没有东西可放，谁也不等谁
                             playback.Pump();
                         }

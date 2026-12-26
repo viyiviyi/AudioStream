@@ -219,6 +219,14 @@ namespace AudioStream
                 return;
             }
 
+            // 对端声明支持无损压缩帧（/Codec/1）。旧版客户端不会发这条，会话就保持原样 PCM 输出；
+            // 反过来旧版服务端收到这条会当作无法识别的命令忽略，客户端仍按帧类型兼容两种数据。
+            if (line == "/Codec/1")
+            {
+                session.CompressionRequested = true;
+                return;
+            }
+
             if (line.StartsWith("/WaveFormat/"))
             {
                 var segments = line.Split('/');
@@ -486,7 +494,40 @@ namespace AudioStream
                 // 上一批还没写完下一批就又发起了，两批数据并发写同一条连接、顺序可能错开——
                 // 音频是连续采样，顺序一乱就是杂音。交给专用的发送线程顺序写。
                 var queue = session.Out;
-                if (queue != null) queue.Enqueue(AudioFraming.Encode(FrameKind.Audio, data, 0, length));
+                if (queue == null) return;
+
+                // 对端声明支持无损压缩时优先发压缩帧。压完不比原文小（或者格式不支持）就照旧发原始 PCM。
+                if (session.CompressionRequested)
+                {
+                    if (!session.EncoderResolved)
+                    {
+                        session.EncoderResolved = true;
+                        var capture = session.Capture;
+                        session.Encoder = capture != null ? PcmEncoder.TryCreate(capture.Format) : null;
+                    }
+                    var encoder = session.Encoder;
+                    if (encoder != null)
+                    {
+                        byte[] compressed = null;
+                        try
+                        {
+                            compressed = encoder.Encode(data, 0, length);
+                        }
+                        catch (Exception ex)
+                        {
+                            // 编码属于尽力而为：任何意外都退回原始帧，不能让发送路径断掉
+                            Logger.Error("无损压缩失败，本条连接的后续音频改发原始 PCM", ex);
+                            session.CompressionRequested = false;
+                            session.Encoder = null;
+                        }
+                        if (compressed != null && compressed.Length < length)
+                        {
+                            queue.Enqueue(AudioFraming.Encode(FrameKind.AudioCompressed, compressed, 0, compressed.Length));
+                            return;
+                        }
+                    }
+                }
+                queue.Enqueue(AudioFraming.Encode(FrameKind.Audio, data, 0, length));
             }
             catch (Exception ex)
             {
@@ -651,8 +692,9 @@ namespace AudioStream
                         var bytesPerSecond = (capture != null && capture.Format != null)
                             ? capture.Format.BytesPerSecond
                             : 0;
+                        // 丢弃的帧可能是压缩过的，线上字节数比原始 PCM 小；按折算回原始 PCM 的字节数算毫秒
                         item.DroppedMs = bytesPerSecond > 0
-                            ? (int)(queue.DroppedBytes * 1000L / bytesPerSecond)
+                            ? (int)(queue.DroppedRawBytes * 1000L / bytesPerSecond)
                             : 0;
                     }
                     items.Add(item);
@@ -684,6 +726,12 @@ namespace AudioStream
             public int LastCommandAt = Environment.TickCount;
             /// <summary>最近一次向对端写出数据的时间，心跳应答用得上。</summary>
             public int LastSendAt = Environment.TickCount;
+            /// <summary>对端是否用 /Codec/1 声明了支持无损压缩帧。读循环线程写、采集线程读，所以用 volatile。</summary>
+            public volatile bool CompressionRequested;
+            /// <summary>是否已经按采集格式尝试建过编码器（不支持时 Encoder 保持 null，不必反复尝试）。</summary>
+            public bool EncoderResolved;
+            /// <summary>这条连接专用的无损编码器；只在采集线程上使用。</summary>
+            public PcmEncoder Encoder;
         }
 
         /// <summary>
@@ -710,9 +758,10 @@ namespace AudioStream
             private bool disposed;
             private volatile bool running = true;
 
-            /// <summary>因为队列积压被丢掉的音频帧数与字节数。</summary>
+            /// <summary>因为队列积压被丢掉的音频帧数、线上字节数，以及折算回原始 PCM 的字节数。</summary>
             public long DroppedFrames;
             public long DroppedBytes;
+            public long DroppedRawBytes;
 
             /// <summary>已经写出去的帧数与音频字节数。</summary>
             public long SentFrames;
@@ -728,6 +777,29 @@ namespace AudioStream
                 worker.Start();
             }
 
+            /// <summary>音频数据帧：原始 PCM 与无损压缩后的 PCM 都算，积压时都可以丢。</summary>
+            private static bool IsAudioFrame(byte[] frame)
+            {
+                if (frame == null || frame.Length <= AudioFraming.HeaderSize) return false;
+                var kind = (FrameKind)frame[AudioFraming.HeaderSize - 1];
+                return kind == FrameKind.Audio || kind == FrameKind.AudioCompressed;
+            }
+
+            /// <summary>一帧音频对应多少原始 PCM 字节。压缩帧从自己的头部读声道与采样数折算，用来正确换算丢弃的毫秒数。</summary>
+            private static long RawAudioBytesOf(byte[] frame)
+            {
+                if (frame == null || frame.Length <= AudioFraming.HeaderSize) return 0;
+                var kind = (FrameKind)frame[AudioFraming.HeaderSize - 1];
+                if (kind == FrameKind.Audio) return frame.Length - AudioFraming.HeaderSize;
+                if (kind != FrameKind.AudioCompressed || frame.Length < AudioFraming.HeaderSize + 12) return 0;
+                var h = AudioFraming.HeaderSize;
+                var bytesPerSample = frame[h + 2];
+                var channels = frame[h + 3];
+                var frameCount = (uint)(frame[h + 4] | (frame[h + 5] << 8) | (frame[h + 6] << 16) | (frame[h + 7] << 24));
+                var remainder = (uint)(frame[h + 8] | (frame[h + 9] << 8) | (frame[h + 10] << 16) | (frame[h + 11] << 24));
+                return (long)frameCount * channels * bytesPerSample + remainder;
+            }
+
             /// <summary>
             /// 入队一帧。音频帧在队列积压到上限时丢最旧的——宁可少放一小段，
             /// 也不要让延迟无限涨上去。控制帧（文本、格式）不丢：丢了对方就不知道发生了什么。
@@ -735,7 +807,7 @@ namespace AudioStream
             public void Enqueue(byte[] frame)
             {
                 if (frame == null || !running) return;
-                var isAudio = frame.Length > AudioFraming.HeaderSize && frame[AudioFraming.HeaderSize - 1] == (byte)FrameKind.Audio;
+                var isAudio = IsAudioFrame(frame);
                 lock (sync)
                 {
                     if (disposed) return;
@@ -744,7 +816,7 @@ namespace AudioStream
                         while (queue.Count > 0 && queuedBytes + frame.Length > maxQueuedBytes)
                         {
                             var oldest = queue.Peek();
-                            if (oldest.Length > AudioFraming.HeaderSize && oldest[AudioFraming.HeaderSize - 1] != (byte)FrameKind.Audio)
+                            if (!IsAudioFrame(oldest))
                             {
                                 // 队首是控制帧，它必须发出去，不能为了腾地方把它丢掉
                                 break;
@@ -753,11 +825,13 @@ namespace AudioStream
                             queuedBytes -= oldest.Length;
                             DroppedFrames++;
                             DroppedBytes += Math.Max(0, oldest.Length - AudioFraming.HeaderSize);
+                            DroppedRawBytes += RawAudioBytesOf(oldest);
                         }
                         if (queuedBytes + frame.Length > maxQueuedBytes)
                         {
                             DroppedFrames++;
                             DroppedBytes += Math.Max(0, frame.Length - AudioFraming.HeaderSize);
+                            DroppedRawBytes += RawAudioBytesOf(frame);
                             return;
                         }
                     }
@@ -789,7 +863,7 @@ namespace AudioStream
                     {
                         stream.Write(frame, 0, frame.Length);
                         SentFrames++;
-                        if (frame.Length > AudioFraming.HeaderSize && frame[AudioFraming.HeaderSize - 1] == (byte)FrameKind.Audio)
+                        if (IsAudioFrame(frame))
                         {
                             SentAudioBytes += frame.Length - AudioFraming.HeaderSize;
                         }
