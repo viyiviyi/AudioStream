@@ -47,7 +47,7 @@ dotnet build AudioStream\AudioStream.csproj
 产出 `AudioStream\bin\Debug\AudioStream.exe`（Release 在 `bin\Release\`，已归集 `dist\` 与 `X:\softs\AudioStream`）。
 
 配置与状态落盘在 `%LocalAppData%\yiyiooo\AudioStream\`：
-`players.json`（拉取记录）、`identity.json`（本机身份）、`grants.json`（拉取授权）、`logs\logger.txt`（日志）。
+`players.json`（拉取记录）、`identity.json`（本机身份）、`grants.json`（拉取授权）、`settings.json`（播放缓冲设置）、`logs\logger.txt`（日志）。
 
 端口：配置界面 HTTP **12570**；音频 TCP **12670**（被占用时自动往后试到 12689）。
 
@@ -96,6 +96,10 @@ dotnet build AudioStream\AudioStream.csproj
 | ├ 任务 2：实现 AAC 编解码与动态协商，替换无损路径 | ✅ 完成 |
 | ├ 任务 3：探针、真实链路与回归验证 | ✅ 完成（产品探针 59 项全过；live 验证 AAC / 旧客户端 / 动态选率） |
 | └ 任务 4：打包与文档 | ✅ 完成（Release 2.3.0.0，dist 与 X 盘 12 个文件 SHA256 全同） |
+| **目标十**：不再压缩，删掉压缩代码；本机流转只留最小交接缓冲 + 时钟对齐，缓冲时间可配置 | ✅ 完成（2.4.0） |
+| ├ 任务 1：移除 AAC/无损压缩代码、帧类型、协商、NAudio 依赖与压缩探针 | ✅ 完成（恢复纯 PCM 帧） |
+| ├ 任务 2：本机流转最小交接缓冲 + 重采样时钟对齐；缓冲配置与网页入口 | ✅ 完成 |
+| └ 任务 3：构建、模拟验证、打包与文档 | ✅ 完成（Debug/Release 2.4.0.0，dist 与 X 盘 10 个文件 SHA256 全同） |
 
 > 计划树是**按会话**存在的，会话一关就查不到了。上面这张表是它在收尾时刻的完整状态。
 
@@ -758,6 +762,52 @@ Release 构建 0 错误 0 警告，`build.ps1 -Pack` 同步 **12 个文件（2.8
 | `tools\aac_live_probe.cs` | **新增**：真实 TCP 服务端 live 验证（raw / legacy202 / aac 动态选率与解码统计） |
 | `tools\compress_probe.cs` | **删除**：对应已下线的自研无损压缩，留着无法编译 |
 
+### 4.14 最新一轮：去掉压缩代码，本机流转改最小交接缓冲 + 时钟对齐，缓冲可配置（2.4.0）
+
+用户原话：「那就不做压缩了，去掉相关代码。优化本机流转就行。」「另外，把缓冲时间做成可配置的。」
+
+**去掉压缩**：2.3.0 的 AAC 编解码（`AudioCompression.cs`、NAudio 的 Media Foundation COM 互操作、`/Codec/AAC/1` 协商、`AudioAac=5` 帧）与 2.2.0 遗留的 `AudioCompressed=4` 枚举全部删除；`TcpServer.SendAudio` 只发原始 `FrameKind.Audio`，丢弃统计改回原始 PCM 字节；`NetAudioRedirector` 只按来源格式接收原始 PCM，不再探测播放端采样率、不再解码。csproj 去掉 NAudio 引用，`packages\NAudio.*` 与 bin/dist 里的 NAudio dll 一并删除，AAC 探针（`aac_probe.cs`、`aac_codec_probe.cs`、`aac_live_probe.cs`、`play_caps_probe.cs`）删除。旧客户端发来的 `/Codec/...` 现在落到「无法识别的命令，已忽略」，不启用压缩，后续原始帧照收。分发文件回到 **10 个（2.5 MB）**，不再带 NAudio。
+
+**本机流转**：旧实现复用网络侧 `PlaybackTuning` 默认值，`TargetBufferMs=30ms`、起播门槛半个目标水位=15ms，漂移重采样也以 30ms 为目标——等于给没有网络的本机链路白白留了 30ms 抖动缓冲。现在：
+- 新增 `PlaybackTuning.CreateForLocal(targetMs)`：`StartImmediately=true`，第一块数据到就起播；`TargetBufferMs` 只作为采集回调到播放线程的最小交接水位；保留重采样时钟对齐，参数收紧为 `DriftSmoothMs=300`、`DriftDeadZoneMs=2`、`DriftGain=0.5`，让水位围绕小目标收敛而不是越播积压越多；容量 `max(120ms, 目标×2)`。
+- 默认 **15ms**（不是 0）：采集与播放一次各约 10ms 一批，0~10ms 目标在来源时钟偏慢时没有余量，会出现离散补帧/欠载；15ms 约是一个半批次的最小安全余量，30 秒模拟在 ±100~±13406ppm、Read 5/10/20ms 下均无计数欠载与溢出，平均水位约 15~16ms（原 30ms 配置模拟约 28~29ms），少约 12~15ms。
+- **缓冲可配置**：新增 `PlaybackSettings.cs`，落盘 `%LOCALAPPDATA%\yiyiooo\AudioStream\settings.json`（`LocalBufferMs` 本机默认 15，`NetworkBufferMs` 网络默认 35，范围 0~500ms，非法值读取时回退默认并记日志）。网络侧 `NetAudioRedirector` 目标水位从配置读取，容量随目标放大。HTTP 新增 `GET /api/buffer`、`POST /api/buffer`（校验、保存、失败原因中文返回），保存后 `PlayerControl.RestartRunning()` 重启正在运行的接收任务让新调参生效。网页「本机信息」下方新增「播放缓冲」卡片：两个毫秒输入 + 「保存缓冲设置」按钮 + 范围/重启说明。`settings.json` 可直接手改（重启程序生效）。
+
+**验证**：
+- Debug / Release `-t:Rebuild` 均 **0 错误 0 警告**，exe 文件版本 **2.4.0.0**；Release `build.ps1 -Pack` 后 dist 与 `X:\softs\AudioStream` 各 10 个文件、逐文件 SHA256 全同，无 NAudio dll。
+- `tools\_check_page.js AudioStream\web\index.html`：内联脚本语法通过、外链 0、JS 取用的 47 个 id 全部存在、图标定义 18/引用无缺失。
+- `tools\_ui_new.js` 在 Release 产物上 **12 项全过**（无横向溢出、字号 14/16、编辑/日志交互、控制台零报错）。
+- Release 上 `_buffer_probe.ps1`：GET 默认 15/35、范围 0~500、非法 `LocalBufferMs=-1` 被拒并返回中文原因、保存 20/40 落盘并可回读、日志出现「播放缓冲设置已更新」。
+- Release 上 `verify-auth.ps1` 31/31 通过、`verify-multi-api.ps1` 31/31 通过。
+- `verify-frames.ps1` 7/11：失败项是本机「远程音频」默认输出在无人播放时环回不出帧（0 帧，环境限制，历史同样现象），以及 2.0.5 起已过期的 `/Reject/self` 断言（现在允许自连），不是本轮引入。
+- 确定性模拟探针 `tools\_local_sim_probe.cs` 直接驱动产品 `PlaybackGroup.BroadcastReaderSource`（10ms 写/读、不碰真实声卡）对比目标 10/15/20/30ms 与来源漂移；目标 10ms 在来源偏慢时偶发欠载（-100ppm 1 次、-1000ppm 3 次 /30 秒），15ms 起在 ±100~±13406ppm、Read 5/10/20ms 下未见计数欠载或溢出，故默认取 15ms。
+
+**没验证**：
+- 本机当前只有一块输出设备「远程音频」且无输入设备，无法让真实 `LocalAudioRedirector` 跑「来源→另一块目标」端到端，也无法实测硬件听感；上述本机水位数字来自算法级模拟，真实声卡+真实晶振差仍需用户在两台设备/多块声卡上确认。硬件探针 `tools\_local_buffer_probe.cs` 因本机输出设备时钟与系统定时器差约 3% 且达到重采样 ±3% 限幅，只能作为存在性探针，不作为调参依据。
+- 网页新卡片的「保存」按钮未做真实浏览器点击验证（接口保存/落盘/回读与页面静态渲染已验证）；旧界面点击脚本本来就不适配新 DOM，未重跑。
+- 其余回归脚本（verify-devices/multi-output/multi-target/failover/reconnect/shared-capture/default-source）依赖多块真实声卡或输入设备，本环境不足未跑；全量回归仍需在设备齐全的机器上补。
+
+**版本**：**2.4.0**（`AssemblyInfo.cs` 与 csproj `ApplicationVersion` 同步 2.3.0.0→2.4.0.0，用 `-t:Rebuild` 避开等长替换导致构建跳过）；Release 0 错误 0 警告，dist 与 X 盘 10 个文件 SHA256 全同。
+
+**这一轮改动的文件**：
+
+| 文件 | 改动 |
+| --- | --- |
+| `AudioStream\AudioServer\AudioCompression.cs` | **删除**（AAC 编解码整体移除） |
+| `AudioStream\AudioServer\AudioFraming.cs` | 删除 `AudioCompressed=4`、`AudioAac=5`，只剩 Audio/Text/WaveFormat |
+| `AudioStream\AudioServer\TcpServer.cs` | 删除 AAC 协商、编码、会话编码器字段与清理；出站队列只按原始 PCM 统计丢帧 |
+| `AudioStream\AudioServer\NetAudioRedirector.cs` | 删除 AAC 解码、协商与播放端采样率探测；目标水位改为读 `PlaybackSettings.NetworkBufferMs`，容量随目标放大 |
+| `AudioStream\AudioServer\PlaybackSettings.cs` | **新增**：缓冲设置持久化、范围校验与默认值 |
+| `AudioStream\AudioServer\PlaybackGroup.cs` | `PlaybackTuning` 加 `StartImmediately` 与 `CreateForLocal`；起播门槛支持立即起播 |
+| `AudioStream\AudioServer\LocalAudioRedirector.cs` | 本机流转改用 `CreateForLocal(PlaybackSettings.LocalBufferMs)`，容量随配置 |
+| `AudioStream\AudioServer\PlayerControl.cs` | 新增 `RestartRunning()` |
+| `AudioStream\AudioServer\HttpRoute\DefaultController.cs` | 新增 GET/POST `/buffer` |
+| `AudioStream\web\index.html` | 新增「播放缓冲」卡片、加载/保存逻辑与事件绑定 |
+| `AudioStream\AudioStream.csproj`、`AudioStream\Properties\AssemblyInfo.cs` | 去掉 NAudio 引用与 AudioCompression 项，版本 2.4.0.0 |
+| `packages\NAudio.Core.2.2.1`、`packages\NAudio.Wasapi.2.2.1`、bin/dist 下 NAudio dll | **删除** |
+| `tools\aac_probe.cs`、`aac_codec_probe.cs`、`aac_live_probe.cs`、`play_caps_probe.cs` | **删除** |
+| `tools\_local_sim_probe.cs`、`tools\_local_buffer_probe.cs`、`tools\_buffer_probe.ps1` | **新增**：本机缓冲算法模拟探针、输出设备硬件探针、缓冲接口/持久化验证脚本（开发用） |
+
 ## 五、下一步
 
 1. **先在两台机器上同时换成新版本**：来源端现在可以选「系统默认输出设备」/「系统默认输入设备」。
@@ -770,9 +820,7 @@ Release 构建 0 错误 0 警告，`build.ps1 -Pack` 同步 **12 个文件（2.8
    再看「谁在拉我」的「链路」列（本机发出去时有没有丢）——这两个数字能把「本机丢的」和「路上/对端丢的」分开。
 5. **若对端报「设备打不开」**：原因现在会直接显示在对端界面上（如「这块设备正被别的程序独占使用」），
    按那句话去关掉占用它的程序，或者改选一块具体设备。
-6. **延迟想再压低**：先把 `PlaybackTuning.TargetBufferMs` 从 35 往下试，用 `_net_probe.ps1 -Seconds 60`
-   跑一遍看欠载是否仍接近零。注意**采集侧的交付粒度才是下限**：事件驱动之后是 10ms 一块，
-   水位压到 30ms 以下就没多少余量吸收网络抖动了。真要更低只能把 IAudioClient3 调通（见 4.10）。
+6. **延迟想再压低**：缓冲时间已经可以配置——网页「播放缓冲」卡片或 `settings.json` 分别改本机流转与网络接收毫秒数（0~500，保存后自动重启运行中的接收）。本机默认 15ms 是采集/播放 10ms 批次的最小安全余量，再往下压（尤其 0~10ms）要靠真实设备实测看欠载；网络默认 35ms，内网稳时往下调并观察欠载/丢旧数据。采集/输出共享模式的 10ms 引擎周期下限仍在，真要 2~3ms 只能把 IAudioClient3 调通（见 4.10）。
 7. **授权想覆盖默认设备**：目前得给真实设备写规则；若嫌麻烦，可以考虑让 `PullAuthorization.Decide`
    在规则里也认这两个特殊值（未做）。
 8. **打包后核一下 X: 的 web 目录**：`X:\softs\AudioStream` 是映射盘，`-Pack` 偶尔只同步过去一部分

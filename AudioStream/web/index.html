@@ -1316,6 +1316,41 @@
             </div>
         </section>
 
+        <!-- 缓冲设置：本机流转只保留最小交接水位，网络接收另设抖动缓冲 -->
+        <section class="card" id="buffer-card">
+            <div class="card-head">
+                <div class="card-title">
+                    <svg class="icon">
+                        <use href="#i-save" />
+                    </svg>
+                    <h2>播放缓冲</h2>
+                </div>
+                <p class="card-desc">本机流转不经过网络，只保留采集到播放的最小交接水位，由时钟对齐防止积压越来越多；网络接收另设抖动缓冲。</p>
+            </div>
+            <div class="card-body">
+                <div class="form-grid">
+                    <div class="field">
+                        <label for="buffer-local">本机流转缓冲（毫秒）</label>
+                        <input type="number" id="buffer-local" min="0" max="500" step="1" value="15">
+                    </div>
+                    <div class="field">
+                        <label for="buffer-network">网络接收缓冲（毫秒）</label>
+                        <input type="number" id="buffer-network" min="0" max="500" step="1" value="35">
+                    </div>
+                    <div class="field" style="align-self:end">
+                        <button id="buffer-save-btn" class="btn btn-primary">
+                            <svg class="icon">
+                                <use href="#i-save" />
+                            </svg> 保存缓冲设置
+                        </button>
+                    </div>
+                </div>
+                <p class="hint" style="margin:12px 0 0" id="buffer-hint">
+                    单位毫秒，范围 0~500：0 表示不额外预留（本机只做时钟对齐、网络只靠最短等待）。数值越小延迟越低，越容易欠载；保存后正在运行的接收任务会自动重启一次。
+                </p>
+            </div>
+        </section>
+
         <!-- 我拉的 -->
         <section class="card">
             <div class="card-head">
@@ -1567,6 +1602,9 @@
         const logToggle = $('log-toggle');
         const logRefresh = $('log-refresh');
         const logFileEl = $('log-file');
+        const bufferLocalInput = $('buffer-local');
+        const bufferNetworkInput = $('buffer-network');
+        const bufferSaveBtn = $('buffer-save-btn');
 
         // ---------- 基础工具 ----------
 
@@ -1665,6 +1703,51 @@
             if (res.Success && res.Result) {
                 grants = res.Result;
                 renderGrants();
+            }
+        }
+
+        async function loadBufferSettings() {
+            const res = await api('/buffer');
+            if (!res.Success || !res.Result) throw new Error(res.Message || '读取缓冲设置失败');
+            bufferLocalInput.value = res.Result.LocalBufferMs;
+            bufferNetworkInput.value = res.Result.NetworkBufferMs;
+            bufferLocalInput.min = res.Result.MinMs;
+            bufferLocalInput.max = res.Result.MaxMs;
+            bufferNetworkInput.min = res.Result.MinMs;
+            bufferNetworkInput.max = res.Result.MaxMs;
+        }
+
+        async function handleSaveBufferSettings() {
+            const local = Number(bufferLocalInput.value);
+            const network = Number(bufferNetworkInput.value);
+            if (!Number.isInteger(local) || !Number.isInteger(network)) {
+                showError('缓冲时间必须是整数毫秒');
+                return;
+            }
+            bufferSaveBtn.disabled = true;
+            try {
+                const res = await api('/buffer', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ LocalBufferMs: local, NetworkBufferMs: network })
+                });
+                if (res.Success) {
+                    showSuccess('缓冲设置已保存，正在播放的接收任务已按新参数重启');
+                } else {
+                    showError(res.Message || '保存缓冲设置失败');
+                }
+            } catch (e) {
+                console.error('保存缓冲设置失败:', e);
+                showError('保存缓冲设置失败，请重试');
+            } finally {
+                bufferSaveBtn.disabled = false;
+            }
+            try {
+                await loadBufferSettings();
+                await loadStatuses();
+                updatePlayerStates();
+            } catch (e) {
+                console.error('刷新缓冲设置失败:', e);
             }
         }
 
@@ -2492,6 +2575,7 @@
 
             grantDefaultSelect.addEventListener('change', handleDefaultAccessChange);
             grantAddBtn.addEventListener('click', handleSaveGrant);
+            bufferSaveBtn.addEventListener('click', handleSaveBufferSettings);
             approvalListEl.addEventListener('click', handleGrantAction);
             grantListEl.addEventListener('click', handleGrantAction);
 
@@ -2543,6 +2627,7 @@
         async function loadAll() {
             await loadInfo();
             await loadDevices();
+            await loadBufferSettings();
             await loadPlayers();
             await loadClients();
             await loadGrants();

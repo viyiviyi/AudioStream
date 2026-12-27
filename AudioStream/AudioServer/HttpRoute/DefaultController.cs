@@ -146,6 +146,43 @@ namespace AudioStream.AudioServer.HttpRoute
             return new HttpResult<List<string>>() { Result = InitServer.tcpServer.ActiveCaptureDeviceIds() };
         }
 
+        /// <summary>读取播放缓冲设置：本机流转目标水位与网络接收抖动缓冲目标水位，单位毫秒。</summary>
+        [Route(HttpVerbs.Get, "/buffer")]
+        public HttpResult<object> BufferSettings()
+        {
+            return new HttpResult<object>
+            {
+                Result = new
+                {
+                    LocalBufferMs = PlaybackSettings.LocalBufferMs,
+                    NetworkBufferMs = PlaybackSettings.NetworkBufferMs,
+                    MinMs = PlaybackSettings.MinBufferMs,
+                    MaxMs = PlaybackSettings.MaxBufferMs,
+                    File = PlaybackSettings.FilePath
+                }
+            };
+        }
+
+        /// <summary>保存播放缓冲设置，并让正在运行的接收任务按新参数重建（会有一次短暂中断）。</summary>
+        [Route(HttpVerbs.Post, "/buffer")]
+        public async Task<HttpResult<object>> SaveBufferSettings()
+        {
+            var request = await ReadBodyAsync<PlaybackSettingsData>();
+            if (request == null) return Fail("请求内容为空");
+            string error;
+            if (!PlaybackSettings.TryUpdate(request.LocalBufferMs, request.NetworkBufferMs, out error))
+                return Fail(error);
+            InitServer.playerControl.RestartRunning();
+            return new HttpResult<object>
+            {
+                Result = new
+                {
+                    LocalBufferMs = PlaybackSettings.LocalBufferMs,
+                    NetworkBufferMs = PlaybackSettings.NetworkBufferMs
+                }
+            };
+        }
+
         /// <summary>
         /// 冲突自检：这块设备此刻是不是正被本机的某一路远程播放占着。
         /// 界面拿它提前告诉用户哪块设备上有别人的声音在放，排查时也用得着。

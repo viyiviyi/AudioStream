@@ -226,6 +226,21 @@ namespace AudioStream.AudioServer
             SavePlayers();
         }
 
+        /// <summary>
+        /// 缓冲设置改了之后，把正在运行（或正在重试）的接收任务按新参数重新建一遍。
+        /// 播放调参是在建立播放链路时交给 PlaybackGroup 的，不重建不会生效。
+        /// </summary>
+        public void RestartRunning()
+        {
+            foreach (var info in playerInfos.ToArray())
+            {
+                if (playerIdToMap.ContainsKey(info.ID))
+                {
+                    Start(info);
+                }
+            }
+        }
+
         public float GetVolume(string guid)
         {
             return GetPlayer(guid)?.GetVolume() ?? 1;

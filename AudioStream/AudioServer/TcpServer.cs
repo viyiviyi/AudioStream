@@ -219,33 +219,6 @@ namespace AudioStream
                 return;
             }
 
-            // AAC 协商：/Codec/AAC/1/<播放端最高可接受采样率>。对端把播放端（本机目标声卡）在 WASAPI
-            // 共享模式下能接受的最高采样率报过来，服务端等拿到来源采集格式后取
-            // min(来源采样率, 播放端上限, 96000) 里 AAC 支持的最高档来编码。
-            // 旧版客户端不会发这条，会话保持原样 PCM；旧版服务端收到会当未知命令忽略，旧式原样帧仍可收。
-            if (line.StartsWith("/Codec/AAC/"))
-            {
-                var codecParts = line.Split('/');
-                int playbackMax;
-                if (codecParts.Length >= 5 && codecParts[3] == "1" && int.TryParse(codecParts[4], out playbackMax) && playbackMax > 0)
-                {
-                    session.PlaybackMaxSampleRate = playbackMax;
-                    session.AacRequested = true;
-                }
-                else
-                {
-                    Logger.Info("AAC 协商参数无法识别，本条连接保持原样 PCM：" + line);
-                }
-                return;
-            }
-
-            // 2.2.0 客户端发来的 /Codec/1 是「支持自研无损压缩」的声明。2.3.0 起不再发送无损帧，
-            // 这里不启用任何压缩，照旧发原始 Audio 帧——2.2.0 客户端本来就能收原始帧。
-            if (line == "/Codec/1")
-            {
-                return;
-            }
-
             if (line.StartsWith("/WaveFormat/"))
             {
                 var segments = line.Split('/');
@@ -514,60 +487,6 @@ namespace AudioStream
                 // 音频是连续采样，顺序一乱就是杂音。交给专用的发送线程顺序写。
                 var queue = session.Out;
                 if (queue == null) return;
-
-                // 对端协商了 AAC 时优先发 AAC 帧。建不起编码器（格式不支持/没有可用采样率）或编码出错时
-                // 照旧发原始 PCM。攒帧期间 Encode 返回空列表，这一段也不能发原始帧，否则两种格式混在一起。
-                if (session.AacRequested)
-                {
-                    if (!session.EncoderResolved)
-                    {
-                        session.EncoderResolved = true;
-                        var capture = session.Capture;
-                        if (capture != null)
-                        {
-                            string aacError;
-                            session.Encoder = AacEncoder.TryCreate(capture.Format, session.PlaybackMaxSampleRate, out aacError);
-                            if (session.Encoder != null)
-                            {
-                                Logger.Info($"AAC 已启用：来源 {capture.Format.SampleRate} Hz / {capture.Format.Channels} 声道，编码 {session.Encoder.SampleRate} Hz / {session.Encoder.Bitrate / 1000} kbps，播放端上限 {session.PlaybackMaxSampleRate} Hz");
-                            }
-                            else
-                            {
-                                Logger.Info("AAC 不可用，本条连接改发原始 PCM：" + aacError);
-                            }
-                        }
-                    }
-                    var encoder = session.Encoder;
-                    if (encoder != null)
-                    {
-                        List<byte[]> packets = null;
-                        try
-                        {
-                            packets = encoder.Encode(data, 0, length);
-                        }
-                        catch (Exception ex)
-                        {
-                            // 一旦已经发过 AAC 帧就不能再混发原始帧（对端已按 AAC 配置了解码与播放格式）。
-                            // 编码中途失败就结束这条连接，让对端按断线重连重新协商。
-                            Logger.Error("AAC 编码失败，结束本条连接（不混发原始 PCM）", ex);
-                            session.AacRequested = false;
-                            session.Encoder = null;
-                            session.Running = false;
-                            try { encoder.Dispose(); } catch (Exception) { }
-                        }
-                        if (packets == null) return;
-                        if (packets != null)
-                        {
-                            foreach (var packet in packets)
-                            {
-                                var payload = AacFraming.Build(encoder.SampleRate, encoder.Bitrate, encoder.ProfileLevel,
-                                    AacCodec.PrimingSamples, encoder.RawBytesPerEncodedFrame, packet, 0, packet.Length);
-                                queue.Enqueue(AudioFraming.Encode(FrameKind.AudioAac, payload, 0, payload.Length));
-                            }
-                            return;
-                        }
-                    }
-                }
                 queue.Enqueue(AudioFraming.Encode(FrameKind.Audio, data, 0, length));
             }
             catch (Exception ex)
@@ -646,13 +565,6 @@ namespace AudioStream
             {
             }
             ReleaseCapture(session);
-            var encoder = session.Encoder;
-            session.Encoder = null;
-            session.AacRequested = false;
-            if (encoder != null)
-            {
-                try { encoder.Dispose(); } catch (Exception) { }
-            }
             lock (_clientsLock)
             {
                 _clients.Remove(session.Client);
@@ -684,13 +596,6 @@ namespace AudioStream
                 foreach (var session in _sessions.Values)
                 {
                     session.Running = false;
-                    var encoder = session.Encoder;
-                    session.Encoder = null;
-                    session.AacRequested = false;
-                    if (encoder != null)
-                    {
-                        try { encoder.Dispose(); } catch (Exception) { }
-                    }
                     var queue = session.Out;
                     session.Out = null;
                     if (queue != null)
@@ -747,9 +652,8 @@ namespace AudioStream
                         var bytesPerSecond = (capture != null && capture.Format != null)
                             ? capture.Format.BytesPerSecond
                             : 0;
-                        // 丢弃的帧可能是压缩过的，线上字节数比原始 PCM 小；按折算回原始 PCM 的字节数算毫秒
                         item.DroppedMs = bytesPerSecond > 0
-                            ? (int)(queue.DroppedRawBytes * 1000L / bytesPerSecond)
+                            ? (int)(queue.DroppedBytes * 1000L / bytesPerSecond)
                             : 0;
                     }
                     items.Add(item);
@@ -781,14 +685,6 @@ namespace AudioStream
             public int LastCommandAt = Environment.TickCount;
             /// <summary>最近一次向对端写出数据的时间，心跳应答用得上。</summary>
             public int LastSendAt = Environment.TickCount;
-            /// <summary>对端是否用 /Codec/AAC/1 协商了 AAC。读循环线程写、采集线程读，所以用 volatile。</summary>
-            public volatile bool AacRequested;
-            /// <summary>对端报过来的播放端最高可接受采样率（Hz）。</summary>
-            public int PlaybackMaxSampleRate;
-            /// <summary>是否已经按采集格式尝试建过编码器（不支持时 Encoder 保持 null，不必反复尝试）。</summary>
-            public bool EncoderResolved;
-            /// <summary>这条连接专用的 AAC 编码器；只在采集线程上使用。</summary>
-            public AacEncoder Encoder;
         }
 
         /// <summary>
@@ -815,10 +711,9 @@ namespace AudioStream
             private bool disposed;
             private volatile bool running = true;
 
-            /// <summary>因为队列积压被丢掉的音频帧数、线上字节数，以及折算回原始 PCM 的字节数。</summary>
+            /// <summary>因为队列积压被丢掉的音频帧数与字节数（现行链路只有原始 PCM 帧）。</summary>
             public long DroppedFrames;
             public long DroppedBytes;
-            public long DroppedRawBytes;
 
             /// <summary>已经写出去的帧数与音频字节数。</summary>
             public long SentFrames;
@@ -834,23 +729,11 @@ namespace AudioStream
                 worker.Start();
             }
 
-            /// <summary>音频数据帧：原始 PCM 与 AAC 压缩帧都算，积压时都可以丢。</summary>
             private static bool IsAudioFrame(byte[] frame)
             {
                 if (frame == null || frame.Length <= AudioFraming.HeaderSize) return false;
                 var kind = (FrameKind)frame[AudioFraming.HeaderSize - 1];
-                return kind == FrameKind.Audio || kind == FrameKind.AudioAac;
-            }
-
-            /// <summary>一帧音频对应多少来源端原始 PCM 字节。AAC 帧头里带着本帧折算值，用来正确换算丢弃的毫秒数。</summary>
-            private static long RawAudioBytesOf(byte[] frame)
-            {
-                if (frame == null || frame.Length <= AudioFraming.HeaderSize) return 0;
-                var kind = (FrameKind)frame[AudioFraming.HeaderSize - 1];
-                if (kind == FrameKind.Audio) return frame.Length - AudioFraming.HeaderSize;
-                if (kind != FrameKind.AudioAac || frame.Length < AudioFraming.HeaderSize + AacFraming.HeaderSize) return 0;
-                var h = AudioFraming.HeaderSize;
-                return (uint)(frame[h + 16] | (frame[h + 17] << 8) | (frame[h + 18] << 16) | (frame[h + 19] << 24));
+                return kind == FrameKind.Audio;
             }
 
             /// <summary>
@@ -878,13 +761,11 @@ namespace AudioStream
                             queuedBytes -= oldest.Length;
                             DroppedFrames++;
                             DroppedBytes += Math.Max(0, oldest.Length - AudioFraming.HeaderSize);
-                            DroppedRawBytes += RawAudioBytesOf(oldest);
                         }
                         if (queuedBytes + frame.Length > maxQueuedBytes)
                         {
                             DroppedFrames++;
                             DroppedBytes += Math.Max(0, frame.Length - AudioFraming.HeaderSize);
-                            DroppedRawBytes += RawAudioBytesOf(frame);
                             return;
                         }
                     }

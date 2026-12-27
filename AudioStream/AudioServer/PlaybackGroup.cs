@@ -39,11 +39,13 @@ namespace AudioStream.AudioServer
         public int OutputLatencyMs = 10;
 
         /// <summary>
-        /// 抖动缓冲的目标水位（毫秒）。它直接决定端到端延迟的一大半。
-        /// 采集/网络批次本身有 15.6ms 的粒度，水位天然会上下摆这么多，
-        /// 所以目标值不能压到「摆动的下限低于声卡一次请求」的位置，否则就会欠载。
+        /// 缓冲的目标水位（毫秒）。对网络拉取它是抖动缓冲目标，对本地流转它只是采集回调交给播放线程的最小交接水位
+        /// （由重采样时钟对齐稳住，防止两端时钟差让积压越来越多）。实际可配值见 PlaybackSettings。
         /// </summary>
         public int TargetBufferMs = 30;
+
+        /// <summary>有第一块数据就起播，不等目标水位的一半。本地流转没有网络突发，不需要预攒半个水位。</summary>
+        public bool StartImmediately = false;
 
         /// <summary>
         /// 缓冲空时先等这么久再补帧。抖动造成的极短空档靠等就能过去，不必立刻出重复帧。
@@ -112,7 +114,24 @@ namespace AudioStream.AudioServer
         public static PlaybackTuning CreateForNetwork(int targetBufferMs)
         {
             var tuning = new PlaybackTuning();
-            if (targetBufferMs > 0) tuning.TargetBufferMs = targetBufferMs;
+            if (targetBufferMs >= 0) tuning.TargetBufferMs = targetBufferMs;
+            return tuning;
+        }
+
+        /// <summary>
+        /// 本机设备之间流转用的一套：没有网络抖动，不为抖动预攒水位，第一块数据到就起播。
+        /// TargetBufferMs 只是最小的线程交接余量；重采样时钟对齐把它当作目标水位，靠微调速率为误差跑腿，
+        /// 既不让两端晶振差把积压越攒越高，也不做离散丢帧/补帧。传输系数比网络侧更紧一些，
+        /// 这样小目标水位下水位也能较快收敛。
+        /// </summary>
+        public static PlaybackTuning CreateForLocal(int targetBufferMs)
+        {
+            var tuning = new PlaybackTuning();
+            if (targetBufferMs >= 0) tuning.TargetBufferMs = targetBufferMs;
+            tuning.StartImmediately = true;
+            tuning.DriftSmoothMs = 300;
+            tuning.DriftDeadZoneMs = 2;
+            tuning.DriftGain = 0.5;
             return tuning;
         }
     }
@@ -450,8 +469,10 @@ namespace AudioStream.AudioServer
                 output.Reader = reader;
                 // 攒到目标水位的一半再起播。起播门槛压得太低，起播后撑不了多久就要欠载，
                 // 开头那段只能是噼啪声；抬得太高又会把起播拖得明显。一半是这两头的折中。
-                output.StartThresholdBytes = Math.Max(format.BlockAlign,
-                    (long)(format.BytesPerSecond / 1000.0 * tuning.TargetBufferMs / 2));
+                output.StartThresholdBytes = tuning.StartImmediately
+                    ? format.BlockAlign
+                    : Math.Max(format.BlockAlign,
+                        (long)(format.BytesPerSecond / 1000.0 * tuning.TargetBufferMs / 2));
                 output.CreatedAt = Environment.TickCount;
                 output.Output = new WasapiOut();
                 output.Output.Device = target.Device;

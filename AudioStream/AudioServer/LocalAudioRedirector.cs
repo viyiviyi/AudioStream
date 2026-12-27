@@ -18,9 +18,8 @@ namespace AudioStream
     internal class LocalAudioRedirector : IPlayerRedirector
     {
         /// <summary>
-        /// 缓冲长度。采集回调一次可能给好几十毫秒的数据，缓冲必须比它大，
-        /// 否则一次写入就绕圈盖掉还没放出去的部分，听起来就是断断续续。
-        /// 与网络那一侧保持同一套口径（容量 120ms），两条链路的听感才一致。
+        /// 缓冲容量的下限。本地流转按最小交接水位跑，容量只作为防溢出的保险；
+        /// 用户把目标水位配置得较大时再按目标水位的两倍给容量。
         /// </summary>
         private const int BufferMilliseconds = 120;
 
@@ -89,12 +88,15 @@ namespace AudioStream
                 wasapiCapture.Initialize();
 
                 var format = wasapiCapture.WaveFormat;
+                var targetBufferMs = PlaybackSettings.LocalBufferMs;
+                var capacityMs = Math.Max(BufferMilliseconds, targetBufferMs * 2);
                 var capacity = Math.Max(format.BlockAlign * 8,
-                    (int)(format.BytesPerSecond / 1000.0 * BufferMilliseconds));
+                    (int)(format.BytesPerSecond / 1000.0 * capacityMs));
                 buffer = new AudioBroadcastBuffer(capacity);
                 try
                 {
-                    group = new PlaybackGroup(buffer, format, targets, _Volume);
+                    group = new PlaybackGroup(buffer, format, targets, _Volume,
+                        PlaybackTuning.CreateForLocal(targetBufferMs));
                 }
                 catch (Exception e)
                 {

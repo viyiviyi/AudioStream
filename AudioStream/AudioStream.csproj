@@ -28,7 +28,7 @@
     <PublisherName>yiyiooo</PublisherName>
     <OpenBrowserOnPublish>false</OpenBrowserOnPublish>
     <ApplicationRevision>37</ApplicationRevision>
-    <ApplicationVersion>2.3.0.%2a</ApplicationVersion>
+    <ApplicationVersion>2.4.0.%2a</ApplicationVersion>
     <UseApplicationTrust>false</UseApplicationTrust>
     <PublishWizardCompleted>true</PublishWizardCompleted>
     <BootstrapperEnabled>true</BootstrapperEnabled>
@@ -76,12 +76,6 @@
     <Reference Include="CSCore, Version=1.2.1.2, Culture=neutral, PublicKeyToken=5a08f2b6f4415dea, processorArchitecture=MSIL">
       <HintPath>..\packages\CSCore.1.2.1.2\lib\net35-client\CSCore.dll</HintPath>
     </Reference>
-    <Reference Include="NAudio.Core, Version=2.2.1.0, Culture=neutral, PublicKeyToken=e279aa5131008a41, processorArchitecture=MSIL">
-      <HintPath>..\packages\NAudio.Core.2.2.1\lib\netstandard2.0\NAudio.Core.dll</HintPath>
-    </Reference>
-    <Reference Include="NAudio.Wasapi, Version=2.2.1.0, Culture=neutral, PublicKeyToken=e279aa5131008a41, processorArchitecture=MSIL">
-      <HintPath>..\packages\NAudio.Wasapi.2.2.1\lib\netstandard2.0\NAudio.Wasapi.dll</HintPath>
-    </Reference>
     <Reference Include="EmbedIO, Version=3.5.2.0, Culture=neutral, processorArchitecture=MSIL">
       <HintPath>..\packages\EmbedIO.3.5.2\lib\netstandard2.0\EmbedIO.dll</HintPath>
     </Reference>
@@ -109,7 +103,6 @@
   </ItemGroup>
   <ItemGroup>
     <Compile Include="AudioServer\AudioFraming.cs" />
-    <Compile Include="AudioServer\AudioCompression.cs" />
     <Compile Include="AudioServer\HttpRoute\DefaultController.cs" />
     <Compile Include="AudioServer\IPlayerRedirector.cs" />
     <Compile Include="AudioServer\Model\ClientItem.cs" />
@@ -131,6 +124,7 @@
     <Compile Include="AudioServer\HttpServer.cs" />
     <Compile Include="AudioServer\PlaybackGroup.cs" />
     <Compile Include="AudioServer\PlayerControl.cs" />
+    <Compile Include="AudioServer\PlaybackSettings.cs" />
     <Compile Include="AudioServer\TcpAudioServer.cs" />
     <Compile Include="AudioServer\WasapiCaptureTuning.cs" />
     <Compile Include="AudioServer\LocalAudioRedirector.cs" />
