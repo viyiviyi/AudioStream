@@ -132,7 +132,7 @@ namespace AudioStream.AudioServer
         /// <summary>
         /// 新建一条拉取。目标是列表：全播时它们全都出声，主备时按传入顺序当优先级，第一个最优先。
         /// </summary>
-        public PlayerInfo Add(string ip, string sourceDeviceID, string sourceDeviceName, PlaybackPolicy policy, IEnumerable<PlayTarget> targets)
+        public PlayerInfo Add(string ip, string sourceDeviceID, string sourceDeviceName, PlaybackPolicy policy, IEnumerable<PlayTarget> targets, int? networkBufferMs = null)
         {
             var list = DistinctTargets(targets);
             if (list.Count == 0) return null;
@@ -142,6 +142,7 @@ namespace AudioStream.AudioServer
                 SourceDeviceID = sourceDeviceID,
                 SourceDeviceName = sourceDeviceName,
                 Policy = policy,
+                NetworkBufferMs = networkBufferMs,
                 ID = Guid.NewGuid(),
                 Index = playerInfos.Count + 1
             };
@@ -165,7 +166,7 @@ namespace AudioStream.AudioServer
         /// 来源地址（IP）不在这里改：换一台机器等于换一路拉取，重新加一条比悄悄改地址清楚。
         /// 这一路本来在跑就先收掉再按新配置起来，否则用户改完要等下次重启才生效。
         /// </summary>
-        public bool Update(string guid, string sourceDeviceID, string sourceDeviceName, PlaybackPolicy policy, IEnumerable<PlayTarget> targets)
+        public bool Update(string guid, string sourceDeviceID, string sourceDeviceName, PlaybackPolicy policy, IEnumerable<PlayTarget> targets, int? networkBufferMs = null, bool networkBufferSpecified = false)
         {
             var id = Guid.Parse(guid);
             var info = playerInfos.FirstOrDefault(a => a.ID == id);
@@ -180,6 +181,12 @@ namespace AudioStream.AudioServer
                 info.SourceDeviceName = sourceDeviceName;
             }
             info.Policy = policy;
+            // 请求里明确带了 NetworkBufferMs 才改（null 表示清掉独立设置、跟随全局默认）；
+            // 旧调用方不带这个字段，保持这条记录原有的独立缓冲不动。
+            if (networkBufferSpecified)
+            {
+                info.NetworkBufferMs = networkBufferMs;
+            }
             info.Targets.Clear();
             foreach (var target in list)
             {

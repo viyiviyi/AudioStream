@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using Newtonsoft.Json;
 
 namespace AudioStream.AudioServer.Model
 {
@@ -23,5 +24,24 @@ namespace AudioStream.AudioServer.Model
 
         /// <summary>本机的播放设备列表。传进来的顺序就是主备顺序，第一个最优先。</summary>
         public List<PlayTarget> Targets { get; set; }
+
+        /// <summary>
+        /// 这条接收任务自己的网络缓冲目标水位（毫秒）。
+        /// null 表示留空跟随全局网络默认；只有网络接收（IP 非空）才会用到它。
+        /// </summary>
+        private int? networkBufferMs;
+
+        public int? NetworkBufferMs
+        {
+            get { return networkBufferMs; }
+            set { networkBufferMs = value; NetworkBufferSpecified = true; }
+        }
+
+        /// <summary>
+        /// 请求体里到底有没有出现 NetworkBufferMs 这个字段。
+        /// 旧版调用方改任务时不带它，不能因此把已有的独立缓冲覆盖清掉；界面上留空才是有意清除。
+        /// </summary>
+        [JsonIgnore]
+        public bool NetworkBufferSpecified { get; private set; }
     }
 }

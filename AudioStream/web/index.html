@@ -1346,7 +1346,7 @@
                     </div>
                 </div>
                 <p class="hint" style="margin:12px 0 0" id="buffer-hint">
-                    单位毫秒，范围 0~500：0 表示不额外预留（本机只做时钟对齐、网络只靠最短等待）。数值越小延迟越低，越容易欠载；保存后正在运行的接收任务会自动重启一次。
+                    单位毫秒，范围 0~500：0 表示不额外预留（本机只做时钟对齐、网络只靠最短等待）。数值越小延迟越低，越容易欠载；这里的网络接收缓冲是全局默认值，每条接收任务可以在新建或编辑时单独填写自己的缓冲，留空即跟随这里。保存后正在运行的接收任务会自动重启一次。
                 </p>
             </div>
         </section>
@@ -1398,6 +1398,10 @@
                             <option value="All">全部设备同时播放</option>
                             <option value="Failover">顺序备用（使用第一个可用设备）</option>
                         </select>
+                    </div>
+                    <div class="field">
+                        <label for="new-buffer">网络缓冲（毫秒） <span class="sub">仅网络接收</span></label>
+                        <input type="number" id="new-buffer" min="0" max="500" step="1" placeholder="留空跟随全局默认">
                     </div>
                     <div class="field full">
                         <div class="label-line" style="justify-content:space-between">
@@ -1579,6 +1583,7 @@
         let volumeDragging = false;
         let logExpanded = false;
         let currentOperation = null;
+        let bufferDefaults = { local: 15, network: 35, min: 0, max: 500 };
 
         // ---------- DOM ----------
         const $ = (id) => document.getElementById(id);
@@ -1588,6 +1593,7 @@
         const newRemoteDeviceSelect = $('new-remote-device');
         const newLocalDeviceList = $('new-local-devices');
         const newPolicySelect = $('new-policy');
+        const newBufferInput = $('new-buffer');
         const addPlayerBtn = $('add-player-btn');
         const editPanel = $('edit-panel');
         const grantDefaultSelect = $('grant-default');
@@ -1709,12 +1715,35 @@
         async function loadBufferSettings() {
             const res = await api('/buffer');
             if (!res.Success || !res.Result) throw new Error(res.Message || '读取缓冲设置失败');
+            bufferDefaults = {
+                local: res.Result.LocalBufferMs,
+                network: res.Result.NetworkBufferMs,
+                min: res.Result.MinMs,
+                max: res.Result.MaxMs
+            };
             bufferLocalInput.value = res.Result.LocalBufferMs;
             bufferNetworkInput.value = res.Result.NetworkBufferMs;
             bufferLocalInput.min = res.Result.MinMs;
             bufferLocalInput.max = res.Result.MaxMs;
             bufferNetworkInput.min = res.Result.MinMs;
             bufferNetworkInput.max = res.Result.MaxMs;
+            if (newBufferInput) {
+                newBufferInput.min = res.Result.MinMs;
+                newBufferInput.max = res.Result.MaxMs;
+                newBufferInput.placeholder = '留空跟随全局默认（当前 ' + res.Result.NetworkBufferMs + 'ms）';
+            }
+        }
+
+        // 读取一条接收任务自己的网络缓冲输入。留空返回 null（跟随全局默认）；其余必须是范围内整数。
+        function parseTaskBufferInput(input) {
+            const raw = (input && input.value != null ? String(input.value) : '').trim();
+            if (raw === '') return { ok: true, value: null };
+            const value = Number(raw);
+            if (!Number.isInteger(value) || value < bufferDefaults.min || value > bufferDefaults.max) {
+                showError('网络缓冲必须是 ' + bufferDefaults.min + '~' + bufferDefaults.max + ' 之间的整数毫秒，留空则跟随全局默认');
+                return { ok: false, value: null };
+            }
+            return { ok: true, value: value };
         }
 
         async function handleSaveBufferSettings() {
@@ -1744,8 +1773,9 @@
             }
             try {
                 await loadBufferSettings();
-                await loadStatuses();
-                updatePlayerStates();
+                // 全局默认值变了，留空跟随默认的任务行显示也要跟着更新
+                playerSignature = '';
+                await loadPlayers();
             } catch (e) {
                 console.error('刷新缓冲设置失败:', e);
             }
@@ -1887,9 +1917,17 @@
         function structureSignature(list) {
             return JSON.stringify(list.map(p => [
                 p.ID, p.IP || '', p.SourceDeviceID || '', p.Policy || '',
+                p.NetworkBufferMs == null ? '' : p.NetworkBufferMs,
                 (p.Targets || []).map(t => (t.DeviceID || '') + '@' + t.Priority).join(','),
                 p.Play ? 1 : 0
             ]));
+        }
+
+        function bufferSummary(player) {
+            if (!player.IP) return '本机缓冲跟随默认（' + bufferDefaults.local + 'ms）';
+            if (player.NetworkBufferMs !== null && player.NetworkBufferMs !== undefined)
+                return '缓冲 ' + player.NetworkBufferMs + 'ms（独立）';
+            return '缓冲跟随默认（' + bufferDefaults.network + 'ms）';
         }
 
         function renderPlayers() {
@@ -1928,7 +1966,7 @@
                     '  <span class="arrow">→</span>' +
                     '  <div class="col col-target">' +
                     '    <span class="small">' + escapeHtml(targetsText(player)) + '</span>' +
-                    '    <span class="small muted">' + (isFailover ? '顺序备用' : '全部设备同时播放') + ' · ' + ((player.Targets || []).length) + ' 个播放设备</span>' +
+                    '    <span class="small muted">' + (isFailover ? '顺序备用' : '全部设备同时播放') + ' · ' + ((player.Targets || []).length) + ' 个播放设备 · ' + escapeHtml(bufferSummary(player)) + '</span>' +
                     '  </div>' +
                     '  <div class="col col-state">' + stateCellHtml(statuses[player.ID]) + '</div>' +
                     '  <div class="col col-volume">' +
@@ -2232,6 +2270,8 @@
                 showError('请至少选择一个播放设备');
                 return;
             }
+            const buffer = parseTaskBufferInput(newBufferInput);
+            if (!buffer.ok) return;
 
             addPlayerBtn.disabled = true;
             try {
@@ -2243,11 +2283,13 @@
                         SourceDeviceID: sourceDeviceId,
                         SourceDeviceName: sourceDeviceName,
                         Policy: newPolicySelect.value,
+                        NetworkBufferMs: buffer.value,
                         Targets: selectedTargets.map(t => ({ DeviceID: t.deviceId, DeviceName: t.deviceName }))
                     })
                 });
                 if (res.Success) {
                     selectedTargets = [];
+                    if (newBufferInput) newBufferInput.value = '';
                     renderTargetPicker(newLocalDeviceList, selectedTargets, devices);
                     collectTargetsFrom(newLocalDeviceList, selectedTargets, $('new-target-order'));
                     playerSignature = '';
@@ -2353,6 +2395,10 @@
                 '    </select>' +
                 '  </div>' +
                 '  <div class="field" style="grid-column:1/-1">' +
+                '    <label for="edit-buffer">网络缓冲（毫秒） <span class="sub">仅网络接收（来源地址非空）时生效；留空跟随全局默认（当前 ' + bufferDefaults.network + 'ms）</span></label>' +
+                '    <input type="number" id="edit-buffer" min="' + bufferDefaults.min + '" max="' + bufferDefaults.max + '" step="1" placeholder="留空跟随全局默认" value="' + (player.NetworkBufferMs == null ? '' : escapeHtml(String(player.NetworkBufferMs))) + '">' +
+                '  </div>' +
+                '  <div class="field" style="grid-column:1/-1">' +
                 '    <label>播放设备</label>' +
                 '    <div id="edit-local-devices" class="check-list"></div>' +
                 '    <div id="edit-target-order" class="order-line"></div>' +
@@ -2416,6 +2462,8 @@
                 showError('请至少选择一个播放设备');
                 return;
             }
+            const buffer = parseTaskBufferInput($('edit-buffer'));
+            if (!buffer.ok) return;
             const player = editing.player;
             const policy = $('edit-policy').value;
             const button = $('edit-save-btn');
@@ -2429,6 +2477,7 @@
                         SourceDeviceID: editSourceDeviceId,
                         SourceDeviceName: editSourceDeviceName || editSourceDeviceId,
                         Policy: policy,
+                        NetworkBufferMs: buffer.value,
                         Targets: editTargets.map(t => ({ DeviceID: t.deviceId, DeviceName: t.deviceName }))
                     })
                 });

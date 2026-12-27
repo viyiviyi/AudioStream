@@ -88,12 +88,13 @@ namespace AudioStream.AudioServer
                 if (group != null) group.Volume = value;
             }
         }
-        public NetAudioRedirector(IList<PlaybackTargetSpec> targets, string address, string sourceDeviceID = null, float Volume = 1, string sourceDeviceName = null)
+        public NetAudioRedirector(IList<PlaybackTargetSpec> targets, string address, string sourceDeviceID = null, float Volume = 1, string sourceDeviceName = null, int? targetBufferOverrideMs = null)
         {
             _Volume = Volume;
             _address = address;
             isRun = true;
-            var targetBufferMs = PlaybackSettings.NetworkBufferMs;
+            // 每条接收任务可以按来源网络环境独立设缓冲；留空才跟随全局网络默认。
+            var targetBufferMs = PlaybackSettings.ResolveNetworkBuffer(targetBufferOverrideMs);
             // 来源和目标不能是同一块设备：那等于把刚放出去的声音再采回来，会一直自激啸叫。
             // 服务端那条采播冲突判据管不到「自连的第一路」——建连时它还没开始往这块设备播放。
             if (targets != null && !string.IsNullOrEmpty(sourceDeviceID))

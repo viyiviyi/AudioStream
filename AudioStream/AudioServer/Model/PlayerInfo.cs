@@ -15,6 +15,11 @@ namespace AudioStream.AudioServer
         public string PcName { get; set; }
         public string RemakeName { get; set; }
         public float Volume { get; set; } = 1;
+        /// <summary>
+        /// 这条接收任务独立设置的网络缓冲目标水位（毫秒）。
+        /// null 表示跟随全局网络默认（PlaybackSettings.NetworkBufferMs）；只对网络接收生效。
+        /// </summary>
+        public int? NetworkBufferMs { get; set; }
         public int Index { get; set; }
         public bool Play { get; set; } = false;
 

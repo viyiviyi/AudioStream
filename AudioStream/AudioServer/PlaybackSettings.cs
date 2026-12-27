@@ -60,6 +60,24 @@ namespace AudioStream.AudioServer
             return true;
         }
 
+        /// <summary>校验某条接收任务独立设置的网络缓冲；null 表示跟随全局默认，永远合法。</summary>
+        public static bool ValidateTaskBuffer(int? networkBufferMs, out string error)
+        {
+            if (networkBufferMs.HasValue && (networkBufferMs.Value < MinBufferMs || networkBufferMs.Value > MaxBufferMs))
+            {
+                error = "网络接收缓冲时间必须在 " + MinBufferMs + " 到 " + MaxBufferMs + " 毫秒之间";
+                return false;
+            }
+            error = null;
+            return true;
+        }
+
+        /// <summary>某条任务最终生效的网络缓冲：自己的设置优先，留空用全局默认。</summary>
+        public static int ResolveNetworkBuffer(int? taskNetworkBufferMs)
+        {
+            return taskNetworkBufferMs ?? NetworkBufferMs;
+        }
+
         public static bool TryUpdate(int local, int network, out string error)
         {
             if (!Validate(local, network, out error)) return false;

@@ -24,6 +24,8 @@ namespace AudioStream.AudioServer.Model
         public string SourceDeviceName { get; set; }
 
         public float Volume { get; set; }
+        /// <summary>这条接收任务独立设置的网络缓冲毫秒数；null 表示跟随全局网络默认。</summary>
+        public int? NetworkBufferMs { get; set; }
         public int Index { get; set; }
         public bool Play { get; set; }
 
@@ -44,6 +46,7 @@ namespace AudioStream.AudioServer.Model
                 SourceDeviceID = info.SourceDeviceID,
                 SourceDeviceName = info.SourceDeviceName,
                 Volume = info.Volume,
+                NetworkBufferMs = info.NetworkBufferMs,
                 Index = info.Index,
                 Play = info.Play,
                 Policy = info.Policy.ToString(),

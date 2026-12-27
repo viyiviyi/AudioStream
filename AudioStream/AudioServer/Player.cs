@@ -332,7 +332,7 @@ namespace AudioStream.AudioServer
 
             if (remote)
             {
-                var net = new NetAudioRedirector(specs, playerInfo.IP, playerInfo.SourceDeviceID, playerInfo.Volume, playerInfo.SourceDeviceName);
+                var net = new NetAudioRedirector(specs, playerInfo.IP, playerInfo.SourceDeviceID, playerInfo.Volume, playerInfo.SourceDeviceName, playerInfo.NetworkBufferMs);
                 audioRedirector = net;
                 PeerName = string.IsNullOrEmpty(net.RemotePcName) ? net.RemoteMachineId : net.RemotePcName;
                 if (!net.IsActive)

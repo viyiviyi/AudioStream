@@ -370,7 +370,7 @@ namespace AudioStream.AudioServer.HttpRoute
             string error;
             if (!Validate(request, out error)) return Fail(error);
             var info = InitServer.playerControl.Add(request.IP, request.SourceDeviceID, request.SourceDeviceName,
-                ParsePolicy(request.Policy), request.Targets);
+                ParsePolicy(request.Policy), request.Targets, request.NetworkBufferMs);
             if (info == null) return Fail("这一路没能建起来，请检查设备是否可用");
             return new HttpResult<object> { Result = PlayerView.From(info) };
         }
@@ -389,7 +389,7 @@ namespace AudioStream.AudioServer.HttpRoute
             string error;
             if (!Validate(request, out error)) return Fail(error);
             if (!InitServer.playerControl.Update(id, request.SourceDeviceID, request.SourceDeviceName,
-                ParsePolicy(request.Policy), request.Targets))
+                ParsePolicy(request.Policy), request.Targets, request.NetworkBufferMs, request.NetworkBufferSpecified))
             {
                 return Fail("找不到这条拉取，或者没能按新的设备重新起来");
             }
@@ -413,6 +413,10 @@ namespace AudioStream.AudioServer.HttpRoute
             if (request.Targets == null || request.Targets.Count == 0)
             {
                 error = "请选择播放音频设备";
+                return false;
+            }
+            if (request.NetworkBufferSpecified && !PlaybackSettings.ValidateTaskBuffer(request.NetworkBufferMs, out error))
+            {
                 return false;
             }
             return true;

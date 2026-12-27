@@ -104,6 +104,10 @@ dotnet build AudioStream\AudioStream.csproj
 | ├ 任务 1：真机运行 2.4.0 实测本机流转音质计数 | ✅ 完成（发现并修复 WasapiOut 默认轮询、回调内 Sleep、启动预攒不足） |
 | ├ 任务 2：补验缓冲配置接口、运行中重启与网页真实点击 | ✅ 完成（2.4.1 全部通过） |
 | └ 任务 3：汇总结果、修复问题并更新文档 | ✅ 完成（Release 2.4.1.0，dist 与 X 盘 10 个文件 SHA256 全同） |
+| **目标十二**：每条接收任务可独立设置网络缓冲，留空跟随全局默认 | ✅ 完成（2.5.0） |
+| ├ 任务 1：模型、校验、持久化与运行时接通 | ✅ 完成（可空 NetworkBufferMs 贯穿请求/配置/视图；NetAudioRedirector 用任务覆盖或全局默认） |
+| ├ 任务 2：HTTP 接口与网页新建/编辑/列表显示 | ✅ 完成（verify-task-buffer 19 项、无头 Chrome 17 项全过） |
+| └ 任务 3：验证、打包与文档 | ✅ 完成（Release 2.5.0.0，dist 与 X 盘 10 个文件 SHA256 全同） |
 
 > 计划树是**按会话**存在的，会话一关就查不到了。上面这张表是它在收尾时刻的完整状态。
 
@@ -855,6 +859,47 @@ CABLE 的首个 0ms 是播放线程刚起来前的采样；它的事件驱动设
 
 **版本**：**2.4.1**（`AssemblyInfo.cs` 的 `AssemblyVersion/AssemblyFileVersion` 2.4.0.0→2.4.1.0，csproj `ApplicationVersion` 2.4.0.%2a→2.4.1.%2a，均用 `-t:Rebuild`；Debug/Release 均 0 错误 0 警告）。改动集中在 `AudioStream\AudioServer\PlaybackGroup.cs` 与 `AudioStream\AudioStream.csproj`（AllowUnsafeBlocks、版本）。
 
+### 4.16 最新一轮：每条接收任务可独立设置网络缓冲（2.5.0）
+
+用户原话：「缓充能独立设置吗？因为每个来源的网络环境可能不一样。」追问粒度后用户选择「每条接收任务独立设置（推荐）」。
+
+**做法**：
+- `PlayerRequest`、`PlayerInfo`、`PlayerView` 增加可空 `NetworkBufferMs`（毫秒）。null 表示留空跟随全局网络默认（`PlaybackSettings.NetworkBufferMs`，默认 35ms）；独立值范围 0~500，越界返回中文错误「网络接收缓冲时间必须在 0 到 500 毫秒之间」。
+- `PlayerRequest` 额外记录 `NetworkBufferSpecified`（JsonIgnore）：旧调用方更新任务时不带该字段，保持任务原有独立设置不动；请求里显式传 `null` 才清除覆盖、回到跟随全局默认。创建时省略或传 null 都是跟随默认。
+- `PlaybackSettings` 新增 `ValidateTaskBuffer(int?)` 与 `ResolveNetworkBuffer(int?)`：任务值优先，留空用全局默认。`NetAudioRedirector` 构造新增可选 `targetBufferOverrideMs`，目标水位、缓冲容量（`max(120ms, 目标×2)`）与 `PlaybackTuning.CreateForNetwork` 均使用该生效值。`Player.StartWith` 传入 `playerInfo.NetworkBufferMs`。
+- `PlayerControl.Add` 写入覆盖；`PlayerControl.Update` 仅在请求明确携带字段时修改，并沿用「运行中的任务按新配置重启」；值随 `players.json` 落盘，重启程序后保持。全局 `settings.json` 与本机流转缓冲不受单任务设置影响。
+- HTTP：`POST /api/players`、`POST /api/players/update` 接受 `NetworkBufferMs`；`GET /api/players` 返回 `NetworkBufferMs`（数字或 null）；`Validate` 校验范围；老接口 `/add_player` 不带覆盖，任务跟随全局默认。
+- 网页：新建接收与编辑面板增加「网络缓冲（毫秒）」输入框，范围随 `/api/buffer` 返回的 MinMs/MaxMs，占位提示「留空跟随全局默认（当前 Nms）」；提交前校验整数与范围并中文提示。任务行副标题显示缓冲来源：网络任务独立时为「缓冲 Xms（独立）」，留空为「缓冲跟随默认（Nms）」；本机任务显示「本机缓冲跟随默认（Nms）」。缓冲设置卡片的提示补充了「每任务可独立设置、留空跟随这里」。
+
+**验证（最终 Release 2.5.0.0）**：
+- 构建：Debug / Release 均用 `-t:Rebuild`，0 错误 0 警告；`build.ps1 -Configuration Release -Pack` 打包到 dist 与 `X:\softs\AudioStream`，各 10 个文件，逐文件 SHA256 全同，exe 文件版本 2.5.0.0。
+- 新增 `tools\verify-task-buffer.ps1`，在 Release 2.5.0.0 上 **19 项全过**：创建 80ms 成功并在返回/列表/players.json 中一致；不改全局默认与 settings.json；更新请求省略字段仍保留 80ms；编辑改成 120ms；重启程序后仍 120ms；显式 null 清除为跟随默认；501/-1 创建被中文拒绝且不留记录；更新 999 被拒绝且不改原值；0 与 500 边界合法；留空创建返回 null；同时两条任务可分别持有 500 与 60ms 互不影响；老 add_player 创建的任务跟随默认；全程全局设置未被改动。
+- 回归 `tools\verify-multi-api.ps1` 在 Release 2.5.0.0 上 **31 项全过**；`tools\_check_page.js` 静态自检通过（内联脚本语法通过、0 外链、70 个 id 中 JS 取用的 49 个全部存在、18 个图标符号齐全）。
+- 无头 Chrome 真实点击 `tools\_ui_task_buffer_run.ps1` + `tools\_ui_task_buffer.js`（Release 2.5.0.0，合成任务配置，测试后恢复）**17 项全过**：新建/编辑都有缓冲输入框并回显 80ms；编辑改成 66ms 保存后接口生效且行刷新为「缓冲 66ms（独立）」；填 999 行内报错且原值不动；清空保存后接口为 null、行改为「缓冲跟随默认」；新建填 -1 行内报错；新建填 48ms 创建成功、输入框清空、行显示独立 48ms；控制台 0 报错、无未捕获异常。
+
+**没验证/遗留**：
+- 本轮在需要做真实网络回环运行时验证时，本机 MMDevice 活动端点枚举为 0（系统音频服务与 Win32 设备存在，但应用 `/api/devices` 为空；此前 2.4.1 真机测试时可用），因此**未能实测不同任务运行时 `/api/play-status` 的 `Quality.TargetLevelMs` 是否分别等于各自覆盖值**；该链路由请求→持久化→`Player.StartWith`→`NetAudioRedirector` 的代码路径与编译保证，待设备活动恢复后可补一次真实网络回环取样。
+- 网页只显示覆盖值/跟随默认值；全局默认改变后，留空的任务行显示会随页面刷新；已独立设置的任务值不受全局默认变化影响。
+
+**版本**：**2.5.0**（`AssemblyInfo.cs` 2.4.1.0→2.5.0.0，csproj `ApplicationVersion` 2.4.1.%2a→2.5.0.%2a，`-t:Rebuild` 避免等长替换被跳过）。
+
+**目标十二改动的文件**：
+
+| 文件 | 改动 |
+|---|---|
+| `AudioStream\AudioServer\Model\PlayerRequest.cs` | 新增可空 `NetworkBufferMs` 与 JsonIgnore 的 `NetworkBufferSpecified` |
+| `AudioStream\AudioServer\Model\PlayerInfo.cs` | 新增可空 `NetworkBufferMs`，随 players.json 持久化 |
+| `AudioStream\AudioServer\Model\PlayerView.cs` | 接口返回可空 `NetworkBufferMs` |
+| `AudioStream\AudioServer\PlaybackSettings.cs` | `ValidateTaskBuffer`、`ResolveNetworkBuffer` |
+| `AudioStream\AudioServer\NetAudioRedirector.cs` | 构造可选 `targetBufferOverrideMs`，按任务覆盖或全局默认生效 |
+| `AudioStream\AudioServer\Player.cs` | 创建 `NetAudioRedirector` 时传入任务的 `NetworkBufferMs` |
+| `AudioStream\AudioServer\PlayerControl.cs` | Add 写入覆盖；Update 仅在显式携带字段时更新（null 清除） |
+| `AudioStream\AudioServer\HttpRoute\DefaultController.cs` | 创建/更新校验并透传 `NetworkBufferMs`，查询返回由 PlayerView 带入 |
+| `AudioStream\web\index.html` | 新建/编辑缓冲输入与校验、任务行缓冲来源显示、缓冲卡片说明更新 |
+| `tools\verify-task-buffer.ps1` | **新增**：19 项接口/持久化验证 |
+| `tools\_ui_task_buffer.js`、`tools\_ui_task_buffer_run.ps1` | **新增**：17 项无头 Chrome 真实点击验证与临时实例包装 |
+| `AudioStream\Properties\AssemblyInfo.cs`、`AudioStream\AudioStream.csproj` | 版本 2.5.0.0 |
+
 ## 五、下一步
 
 1. **先在两台机器上同时换成新版本**：来源端现在可以选「系统默认输出设备」/「系统默认输入设备」。
@@ -867,7 +912,7 @@ CABLE 的首个 0ms 是播放线程刚起来前的采样；它的事件驱动设
    再看「谁在拉我」的「链路」列（本机发出去时有没有丢）——这两个数字能把「本机丢的」和「路上/对端丢的」分开。
 5. **若对端报「设备打不开」**：原因现在会直接显示在对端界面上（如「这块设备正被别的程序独占使用」），
    按那句话去关掉占用它的程序，或者改选一块具体设备。
-6. **延迟想再压低**：缓冲时间已经可以配置——网页「播放缓冲」卡片或 `settings.json` 分别改本机流转与网络接收毫秒数（0~500，保存后自动重启运行中的接收）。本机默认 15ms 是采集/播放 10ms 批次的最小安全余量，再往下压（尤其 0~10ms）要靠真实设备实测看欠载；网络默认 35ms，内网稳时往下调并观察欠载/丢旧数据。采集/输出共享模式的 10ms 引擎周期下限仍在，真要 2~3ms 只能把 IAudioClient3 调通（见 4.10）。
+6. **延迟想再压低**：缓冲时间已经可以配置——网页「播放缓冲」卡片或 `settings.json` 分别改本机流转与全局网络接收毫秒数（0~500，保存后自动重启运行中的接收）。本机默认 15ms 是采集/播放 10ms 批次的最小安全余量，再往下压（尤其 0~10ms）要靠真实设备实测看欠载；网络默认 35ms，内网稳时往下调并观察欠载/丢旧数据。**不同来源网络环境不同**时，在新建接收或编辑该任务时单独填「网络缓冲（毫秒）」，留空跟随全局默认；该值随任务保存，重启程序仍生效，改全局默认不会改掉已独立设置的任务。采集/输出共享模式的 10ms 引擎周期下限仍在，真要 2~3ms 只能把 IAudioClient3 调通（见 4.10）。
 7. **授权想覆盖默认设备**：目前得给真实设备写规则；若嫌麻烦，可以考虑让 `PullAuthorization.Decide`
    在规则里也认这两个特殊值（未做）。
 8. **打包后核一下 X: 的 web 目录**：`X:\softs\AudioStream` 是映射盘，`-Pack` 偶尔只同步过去一部分
