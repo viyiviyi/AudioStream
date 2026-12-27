@@ -44,8 +44,18 @@ namespace AudioStream.AudioServer
         /// </summary>
         public int TargetBufferMs = 30;
 
-        /// <summary>有第一块数据就起播，不等目标水位的一半。本地流转没有网络突发，不需要预攒半个水位。</summary>
+        /// <summary>
+        /// 本机流转的起播方式：不等网络版的目标水位一半，而是先一次性预攒一小段把事件驱动输出喂起来，
+        /// 起播后稳态水位只由 TargetBufferMs（最小交接量）决定。
+        /// </summary>
         public bool StartImmediately = false;
+
+        /// <summary>
+        /// 播放侧是否用 WASAPI 事件驱动回调。只在本机流转打开：CSCore 默认的轮询 Sleep
+        /// 会被 15.6ms 系统节拍量化，实测欠供约 4%，水位和重采样永远追不回来。
+        /// 网络侧保持原有行为不动，避免改变已验证的抖动容忍度。
+        /// </summary>
+        public bool EventDrivenOutput = false;
 
         /// <summary>
         /// 缓冲空时先等这么久再补帧。抖动造成的极短空档靠等就能过去，不必立刻出重复帧。
@@ -132,6 +142,11 @@ namespace AudioStream.AudioServer
             tuning.DriftSmoothMs = 300;
             tuning.DriftDeadZoneMs = 2;
             tuning.DriftGain = 0.5;
+            tuning.EventDrivenOutput = true;
+            // 本机流转的读取跑在事件驱动的声卡线程上，绝不能在里面 Sleep 等数据：
+            // 数据没到就立刻补上一帧并计数，等下一批采集到了自然接上。原来的 15ms 等待
+            // 会把回调线程卡住，表现成输出欠供、水位和重采样跟随永远追不回来。
+            tuning.UnderrunWaitMs = 0;
             return tuning;
         }
     }
@@ -208,6 +223,9 @@ namespace AudioStream.AudioServer
 
         /// <summary>起播门槛的宽限期：这么久还没攒够门槛也先播起来（只要有数据）。</summary>
         private const int StartGraceMs = 800;
+
+        /// <summary>本机流转一次性起播预攒的下限（毫秒）：喂满事件驱动输出的首个设备缓冲，稳态水位另算。</summary>
+        private const int LocalStartPrefillMs = 120;
         private readonly PlaybackTuning tuning;
         private float volume = 1;
         private volatile bool disposed;
@@ -467,17 +485,21 @@ namespace AudioStream.AudioServer
                 var reader = buffer.CreateReader();
                 var source = new BroadcastReaderSource(reader, format, tuning, output.Stats);
                 output.Reader = reader;
-                // 攒到目标水位的一半再起播。起播门槛压得太低，起播后撑不了多久就要欠载，
-                // 开头那段只能是噼啪声；抬得太高又会把起播拖得明显。一半是这两头的折中。
+                // 网络：攒到目标水位的一半再起播，小了开头欠载、大了起播拖沓。
+                // 本机：事件驱动输出第一次启动会一次性吃掉约 100ms 把设备缓冲灌满（实测 Realtek/虚拟声卡
+                // 都需要，CABLE 不需要但多等无害），预攒不够这段就在起步瞬间欠载。
+                // 所以起播前一次性预攒至少 120ms；这只是一次性的起播门槛，不是稳态水位——
+                // 起播后重采样时钟对齐会把水位收到 TargetBufferMs（默认 15ms）。目标设 0 则不等、立即起播。
                 output.StartThresholdBytes = tuning.StartImmediately
-                    ? format.BlockAlign
+                    ? (tuning.TargetBufferMs > 0
+                        ? Math.Max(format.BlockAlign, (long)(format.BytesPerSecond / 1000.0 * Math.Max(tuning.TargetBufferMs, LocalStartPrefillMs)))
+                        : format.BlockAlign)
                     : Math.Max(format.BlockAlign,
                         (long)(format.BytesPerSecond / 1000.0 * tuning.TargetBufferMs / 2));
                 output.CreatedAt = Environment.TickCount;
-                output.Output = new WasapiOut();
+                // 本机流转用事件驱动播放；网络侧沿用原来的轮询行为（EventDrivenOutput=false）。
+                output.Output = new WasapiOut(tuning.EventDrivenOutput, AudioClientShareMode.Shared, tuning.OutputLatencyMs);
                 output.Output.Device = target.Device;
-                // 缓冲只有 1ms 时，声卡线程但凡被系统调度慢一点就直接欠载，听感是持续的噼啪声。
-                // 20ms 是稳态与延迟之间的折中，端到端仍然落在内网可接受的范围里。
                 output.Output.Latency = tuning.OutputLatencyMs;
                 output.Output.Initialize(source.ToSampleSource().ToWaveSource());
                 output.Output.Volume = volume;
@@ -730,46 +752,53 @@ namespace AudioStream.AudioServer
                     return count;
                 }
 
-                for (var i = 0; i < outFrames; i++)
+                // 逐帧线性插值。内层是每 10ms 就要跑几百帧的热路径：
+                // 原来逐样本 BitConverter.GetBytes 会产生大量短命数组，锁相时拖慢声卡线程；
+                // 这里改用指针直接读写 float / int16，不分配内存。
+                unsafe
                 {
-                    var p = readPos + i * resampleRatio;
-                    var i0 = (int)p;
-                    var frac = p - i0;
-                    if (i0 < 0)
+                    fixed (byte* rp = reservoir)
+                    fixed (byte* bp = buffer)
                     {
-                        i0 = 0;
-                        frac = 0;
-                    }
-                    // 已经到暂存末尾：拿最后一帧顶上，别越界
-                    if (i0 > frames - 2)
-                    {
-                        i0 = frames - 2;
-                        frac = 0;
-                    }
-                    var srcA = i0 * blockAlign;
-                    var srcB = srcA + blockAlign;
-                    var dst = offset + i * blockAlign;
-                    if (fadeBytesPerSample == 4)
-                    {
-                        for (var c = 0; c < channels; c++)
+                        for (var i = 0; i < outFrames; i++)
                         {
-                            var at = c * 4;
-                            var a = BitConverter.ToSingle(reservoir, srcA + at);
-                            var b = BitConverter.ToSingle(reservoir, srcB + at);
-                            var mixed = BitConverter.GetBytes((float)(a + (b - a) * frac));
-                            Buffer.BlockCopy(mixed, 0, buffer, dst + at, 4);
-                        }
-                    }
-                    else
-                    {
-                        for (var c = 0; c < channels; c++)
-                        {
-                            var at = c * 2;
-                            var a = BitConverter.ToInt16(reservoir, srcA + at);
-                            var b = BitConverter.ToInt16(reservoir, srcB + at);
-                            var mixed = (short)(a + (b - a) * frac);
-                            buffer[dst + at] = (byte)(mixed & 0xFF);
-                            buffer[dst + at + 1] = (byte)((mixed >> 8) & 0xFF);
+                            var p = readPos + i * resampleRatio;
+                            var i0 = (int)p;
+                            var frac = p - i0;
+                            if (i0 < 0)
+                            {
+                                i0 = 0;
+                                frac = 0;
+                            }
+                            // 已经到暂存末尾：拿最后一帧顶上，别越界
+                            if (i0 > frames - 2)
+                            {
+                                i0 = frames - 2;
+                                frac = 0;
+                            }
+                            var srcA = i0 * blockAlign;
+                            var srcB = srcA + blockAlign;
+                            var dst = offset + i * blockAlign;
+                            if (fadeBytesPerSample == 4)
+                            {
+                                for (var c = 0; c < channels; c++)
+                                {
+                                    var at = c * 4;
+                                    var a = *(float*)(rp + srcA + at);
+                                    var b = *(float*)(rp + srcB + at);
+                                    *(float*)(bp + dst + at) = (float)(a + (b - a) * frac);
+                                }
+                            }
+                            else
+                            {
+                                for (var c = 0; c < channels; c++)
+                                {
+                                    var at = c * 2;
+                                    var a = *(short*)(rp + srcA + at);
+                                    var b = *(short*)(rp + srcB + at);
+                                    *(short*)(bp + dst + at) = (short)(a + (b - a) * frac);
+                                }
+                            }
                         }
                     }
                 }

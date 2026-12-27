@@ -100,6 +100,10 @@ dotnet build AudioStream\AudioStream.csproj
 | ├ 任务 1：移除 AAC/无损压缩代码、帧类型、协商、NAudio 依赖与压缩探针 | ✅ 完成（恢复纯 PCM 帧） |
 | ├ 任务 2：本机流转最小交接缓冲 + 重采样时钟对齐；缓冲配置与网页入口 | ✅ 完成 |
 | └ 任务 3：构建、模拟验证、打包与文档 | ✅ 完成（Debug/Release 2.4.0.0，dist 与 X 盘 10 个文件 SHA256 全同） |
+| **目标十一**：设备可用后真机实测本机流转，并补验缓冲配置/网页保存 | ✅ 完成（2.4.1：修复播放侧两处轮询/等待导致的低水位失稳） |
+| ├ 任务 1：真机运行 2.4.0 实测本机流转音质计数 | ✅ 完成（发现并修复 WasapiOut 默认轮询、回调内 Sleep、启动预攒不足） |
+| ├ 任务 2：补验缓冲配置接口、运行中重启与网页真实点击 | ✅ 完成（2.4.1 全部通过） |
+| └ 任务 3：汇总结果、修复问题并更新文档 | ✅ 完成（Release 2.4.1.0，dist 与 X 盘 10 个文件 SHA256 全同） |
 
 > 计划树是**按会话**存在的，会话一关就查不到了。上面这张表是它在收尾时刻的完整状态。
 
@@ -807,6 +811,49 @@ Release 构建 0 错误 0 警告，`build.ps1 -Pack` 同步 **12 个文件（2.8
 | `packages\NAudio.Core.2.2.1`、`packages\NAudio.Wasapi.2.2.1`、bin/dist 下 NAudio dll | **删除** |
 | `tools\aac_probe.cs`、`aac_codec_probe.cs`、`aac_live_probe.cs`、`play_caps_probe.cs` | **删除** |
 | `tools\_local_sim_probe.cs`、`tools\_local_buffer_probe.cs`、`tools\_buffer_probe.ps1` | **新增**：本机缓冲算法模拟探针、输出设备硬件探针、缓冲接口/持久化验证脚本（开发用） |
+
+### 4.15 最新一轮：设备可用后真机实测，修掉本机流转播放侧三个真实问题（2.4.1）
+
+用户原话：「现在可以测试了。」
+
+**测试环境**：本机有输入设备（默认 Realtek 麦克风阵列）和多块输出设备。用 `LocalAudioRedirector` 真实链路（来源=Realtek 麦克风，目标分别选 Realtek 扬声器 / Virtual Speakers / CABLE Input；音量 0）采样 `play-status` 的 `Quality`，每秒 2 次。测试前备份并清空 `players.json`，避免旧配置里残留的播放任务同时抢麦克风/CPU；结束后还原（这一条很重要：未清空时同时跑了两条任务，测出过假的启动欠载）。
+
+**真机一测就暴露的问题**（2.4.0 Release 直接测）：
+- 目标水位 15ms，实测 60 秒平均 **30.6ms**、最大 64ms，ResamplePpm 顶在 **+30000ppm**（±3% 限幅），无欠载/溢出但水位根本压不到 15ms。
+- 对照旧实例 2.0.5（目标 30ms）：水位 45/30ms、欠载 3 次、丢旧数据 165ms、跟随 30000ppm——同样在饱和。
+
+**根因与修复（`PlaybackGroup.cs`）**：
+1. **播放侧还是轮询**。`new WasapiOut()` 默认 `eventSync=false`，CSCore 源码里是 `WaitHandle.WaitAny(超时=latency/8=1ms)` 的轮询 Sleep，实际被 Windows 15.6ms 节拍量化：本机探针实测每轮读 16ms 音频、约 60 次/秒，供数只有约 **372kB/s**，而 48000Hz/float32/双声道应为 **384kB/s**，欠供约 3~4%。这解释了为什么水位和重采样永远追不回来。改为本机流转显式 `new WasapiOut(true, AudioClientShareMode.Shared, latency)` 事件驱动；网络侧保持原轮询行为（新增 `PlaybackTuning.EventDrivenOutput`，仅 `CreateForLocal` 打开），避免改变已验证的网络抖动容忍度。
+2. **事件驱动回调里不能 Sleep**。本地调参沿用了网络默认 `UnderrunWaitMs=15`：`Read` 在 `reader.Available < count` 时会在声卡回调线程 `Thread.Sleep(1)` 最多 15ms 等数据，反而卡住供数（Realtek 上表现为供数又掉到约 365kB/s、跟随顶在 50000ppm 仍不稳）。`CreateForLocal` 把 `UnderrunWaitMs=0`，缓冲不足立即补上一帧并计数，不等也不阻塞回调。另外把重采样逐样本 `BitConverter.GetBytes` 改成 `unsafe` 指针直接读写 float/int16，去掉每 10ms 几百个短命数组（csproj 两个配置加 `AllowUnsafeBlocks=true`）。
+3. **事件驱动输出首次启动要喂约 100ms 设备缓冲**。起播门槛只有目标水位（15ms）时，Realtek/Virtual Speakers 起步瞬间欠载 2~4 次（21~44ms）；实测门槛 40/80ms 欠载 3/1 次，120ms 才 0 次。本机起播门槛改为一次性预攒 `max(TargetBufferMs, 120ms)`（`LocalStartPrefillMs=120`，仅本机；目标设 0 时仍立即起播）。**120ms 只是一次性的起播门槛，不是稳态水位**：起播后重采样时钟对齐照常把水位收到 `TargetBufferMs`（默认15ms）。
+
+**最终 Release 2.4.1.0 真机结果**（音量 0，不影响真实数据流；来源均为 Realtek 麦克风阵列）：
+
+| 目标播放设备 | 时长 | 水位 最小/平均/最大 | 目标 | 欠载 | 时钟跟随 | 溢出/丢旧数据 |
+|---|---|---|---|---|---|---|
+| 扬声器 (Realtek(R) Audio) | 60s（118 次采样） | **10 / 14.6 / 30ms** | 15ms | **0 次（0ms）** | 最终 0ppm | 0 / 0ms |
+| Virtual Speakers (AudioRelay) | 30s（59 次采样） | **10 / 15.8 / 20ms** | 15ms | **0 次（0ms）** | 最终 0ppm | 0 / 0ms |
+| CABLE Input (VB-Audio Virtual Cable) | 20s（39 次采样） | 0(起播前)/ **18.8** /70ms | 15ms | **0 次（0ms）** | 最终 0ppm | 0 / 0ms |
+
+CABLE 的首个 0ms 是播放线程刚起来前的采样；它的事件驱动设备不像 Realtek 那样一次性吃掉预攒，所以开头约 2~3 秒水位从 70ms 按 +3% 限幅缓慢回落到 10~20ms（平均被起播段拉高到18.8ms），之后稳态 10~20ms。Realtek 与 Virtual Speakers 的平均值已贴着 15ms 目标；重采样跟随值稳定在 0（偶发数 ppm 属正常修调）。**相对 2.4.0 实测的 30ms 档，稳态水位约减半，且是真机而非仅模拟。**
+
+**网络侧回归**（`_net_probe.ps1`，127.0.0.1 回环，来源麦克风→Virtual Speakers，30s，干净配置）：
+- 原 `dist` 2.4.0（轮询播放）：水位 10/38.5/67ms、欠载 0、跟随 10367ppm。
+- 试验把事件驱动/等待也全局改到网络时，网络回环出现启动欠载 3~7 次；因此最终隔离为仅本机 `EventDrivenOutput=true`、网络保持原轮询与原 `UnderrunWaitMs=15`。
+- 最终 2.4.1 Release：水位 10/36.6/59ms、目标35ms、**欠载 0 次、溢出 0、跟随 0ppm**——网络路径未回归且跟随更稳。
+
+**缓冲配置与网页补验（最终 Release 2.4.1.0）**：
+- 临时测试脚本走 `GET/POST /api/buffer`：默认 15/35、范围 0~500；非法 `LocalBufferMs=-1` 返回 `Success=False` + 中文原因；保存 20/40 成功、`settings.json` 落盘 `{ "LocalBufferMs": 20, "NetworkBufferMs": 40 }`；正在播放的本地任务被重启，`TargetLevelMs` 从 15 变为 20、状态仍 playing；重启程序后 GET 仍读到 20/40，持久化成立。
+- 热重启生效时观测到新任务启动瞬间 **1 次欠载（共10ms）**，之后稳态正常；这是 `PlayerControl.RestartRunning()` 重启播放链的起步竞争，未进一步处理，记录为已知小问题（默认参数首次创建任务为 0 次）。
+- 无头 Chrome 真实点击（`--headless=new --remote-debugging-port=9233`，页面 `http://127.0.0.1:12570/`）5 项全过：初始显示 15/35；改输入框为 18/42 后真实点击「保存缓冲设置」；出现成功提示「缓冲设置已保存，正在播放的接收任务已按新参数重启」；`/api/buffer` 服务端返回与输入框回读均为 18/42；保存按钮恢复可用；浏览器控制台 0 报错；`settings.json` 内容与保存一致。
+- 确定性模拟 `_local_sim_probe` 复跑目标15ms：0/±13406ppm、Read 10/20ms 四组仍全部无欠载、无溢出、水位15~20ms 量级（未依赖硬件）。
+
+**没验证/遗留**：
+- 以上均为本机单实例真实设备链路与脚本数据，仍没有用人耳判断音色/音高漂移听感；+3% 限幅内持续追随时音高变化可能可闻，真实双机/长时间使用仍需用户试听确认。
+- 热重启一次启动欠载（1次/10ms）未修。
+- 旧的 2.4.0 包不含本修复；本轮已用 `build.ps1 -Configuration Release -Pack` 重新打包 **2.4.1** 到 `dist` 与 `X:\softs\AudioStream`（各 10 个文件，SHA256 全同，exe 文件版本 2.4.1.0）。
+
+**版本**：**2.4.1**（`AssemblyInfo.cs` 的 `AssemblyVersion/AssemblyFileVersion` 2.4.0.0→2.4.1.0，csproj `ApplicationVersion` 2.4.0.%2a→2.4.1.%2a，均用 `-t:Rebuild`；Debug/Release 均 0 错误 0 警告）。改动集中在 `AudioStream\AudioServer\PlaybackGroup.cs` 与 `AudioStream\AudioStream.csproj`（AllowUnsafeBlocks、版本）。
 
 ## 五、下一步
 
