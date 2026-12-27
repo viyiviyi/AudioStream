@@ -22,11 +22,14 @@ namespace AudioStream.AudioServer
         /// <summary>音频格式描述（二进制），点单之后由被拉取侧回一条。</summary>
         WaveFormat = 3,
 
+        /// <summary>2.2.0 自研无损压缩帧。2.3.0 起不再发送，仅保留枚举值以免复用旧编号。</summary>
+        AudioCompressed = 4,
+
         /// <summary>
-        /// 无损压缩后的 PCM 数据（编码格式见 AudioCompression.cs）。只有在对端用 /Codec/1
-        /// 声明支持之后才会出现；不支持或压缩后没变小的块仍然走 Audio 原始帧。
+        /// AAC 压缩帧（负载格式见 AacFraming）：只有客户端用 /Codec/AAC/1/&lt;播放端最高采样率&gt;
+        /// 协商且服务端成功建起编码器后才出现。旧客户端、旧服务端、不支持的来源或编码失败时仍走 Audio 原始帧。
         /// </summary>
-        AudioCompressed = 4
+        AudioAac = 5
     }
 
     /// <summary>

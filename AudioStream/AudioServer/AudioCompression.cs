@@ -1,632 +1,819 @@
 using CSCore;
+using NAudio.MediaFoundation;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 
 namespace AudioStream.AudioServer
 {
     /// <summary>
-    /// float32 与「有序整数」之间的映射，以及数值域预测结果的取整。
-    /// 符号位为 0 时翻转符号位，为 1 时按位取反：-∞..+∞ 单调映射到 0..2^32-1。
-    /// 这是双射，解码按逆映射即可还原一个 bit 不差的原值。
+    /// 网络音频链路用的 AAC 有损编码（2.3.0 起替换掉 2.2.0 的无损压缩）。
+    ///
+    /// 实际编解码由 Windows 自带的 Media Foundation MFT 完成：
+    ///   Microsoft AAC Audio Encoder MFT / Microsoft AAC Audio Decoder MFT。
+    /// 本文件只做 PCM 格式转换、下采样、按 1024 采样帧喂给编码器，以及帧头与协商所需的参数选择。
+    /// Media Foundation 的 COM 互操作类型来自随包分发的 NAudio 2.2.1（MIT，只有互操作定义，没有自己的编码器）。
+    ///
+    /// 编码参数：
+    ///   - 采样率动态取编码器支持集合里 ≤ min(来源采样率, 播放端最高可接受采样率, 96000) 的最高档；
+    ///   - 输出恒为双声道 AAC-LC raw access unit（payload type 0，不带 ADTS 头），码率取该档位
+    ///     编码器提供的最高 avgBps（常见档位为 320 kbps，低采样率档为 16/32 kbps）；
+    ///   - 编码输入为 PCM16 双声道；解码输出为 IEEE float32 双声道。
     /// </summary>
-    internal static class AudioFloatOrdering
+    internal static class AacCodec
     {
-        [StructLayout(LayoutKind.Explicit)]
-        private struct Union
-        {
-            [FieldOffset(0)] public float Value;
-            [FieldOffset(0)] public uint Bits;
-        }
+        /// <summary>编码器支持的最高采样率（也是动态选择的上限）。</summary>
+        public const int MaxSampleRate = 96000;
 
-        public static long ToOrdered(uint bits)
-        {
-            return (bits & 0x80000000u) != 0 ? ~bits : bits ^ 0x80000000u;
-        }
+        /// <summary>Media Foundation AAC 编码器立体声实际提供的采样率档位（从高到低，实测枚举所得）。</summary>
+        public static readonly int[] SupportedSampleRates = { 96000, 48000, 44100, 32000, 24000, 22050, 16000, 11025 };
 
-        public static uint FromOrdered(long ordered)
-        {
-            var o = (uint)ordered;
-            return (o & 0x80000000u) != 0 ? o ^ 0x80000000u : ~o;
-        }
-
-        public static float ValueFromOrdered(long ordered)
-        {
-            var u = new Union();
-            u.Bits = FromOrdered(ordered);
-            return u.Value;
-        }
+        /// <summary>AAC 一帧固定 1024 个采样。</summary>
+        public const int SamplesPerFrame = 1024;
 
         /// <summary>
-        /// 把数值域的预测值（double）圆整到 float32 再映射成有序整数。
-        /// 编解码必须做完全相同的运算：非数按 0、超出 float 范围先夹到 ±float.MaxValue。
+        /// 解码端要在开头额外丢弃的 priming 采样帧数，恒为 0。
+        /// 实测 Media Foundation AAC 编码器有约 448 采样的启动/前瞻段（解码出来是低电平的淡入，
+        /// 之后从同一索引起与输入对齐；用非周期噪声做互相关，44100/48000/96000 最佳对齐都是本索引），
+        /// 再剪 448 反而会把真正的音频切掉一段造成错位；这段启动延迟由编码器/解码器自己吸收，
+        /// 表现为首包要等喂满 3 个 1024 采样输入帧才出来。字段保留在帧头里以备将来编码器变化。
         /// </summary>
-        public static long OrderedFromPredictedValue(double predicted)
+        public const int PrimingSamples = 0;
+
+        /// <summary>
+        /// 动态采样率选择：不超过来源端（高了无意义）、不超过播放端最高可接受值（高了放不出来）、
+        /// 不超过编码器上限，在这个范围内取编码器支持的最高档。没有可用档位返回 0。
+        /// </summary>
+        public static int ChooseSampleRate(int sourceSampleRate, int playbackMaxSampleRate)
         {
-            if (double.IsNaN(predicted)) predicted = 0;
-            const double maxFloat = 3.4028234663852886E+38;
-            if (predicted > maxFloat) predicted = maxFloat;
-            else if (predicted < -maxFloat) predicted = -maxFloat;
-            var u = new Union();
-            u.Value = (float)predicted;
-            return ToOrdered(u.Bits);
+            if (sourceSampleRate <= 0 || playbackMaxSampleRate <= 0) return 0;
+            var cap = Math.Min(sourceSampleRate, Math.Min(playbackMaxSampleRate, MaxSampleRate));
+            foreach (var rate in SupportedSampleRates)
+            {
+                if (rate <= cap) return rate;
+            }
+            return 0;
         }
 
-        /// <summary>predictor 3..6：一阶 / 二阶 / 三阶 / 四阶数值域外推，历史不足时退回用前一个值。</summary>
-        public static long PredictOrdered(int predictor, int i, double prev1, double prev2, double prev3, double prev4)
+        public static bool IsSupportedSampleRate(int rate)
         {
-            double predicted;
-            switch (predictor)
+            return Array.IndexOf(SupportedSampleRates, rate) >= 0;
+        }
+    }
+
+    /// <summary>AAC 音频帧的协商载荷与线上帧头。帧头固定 20 字节，小端。</summary>
+    internal static class AacFraming
+    {
+        public const byte Version = 1;
+        public const int HeaderSize = 20;
+
+        /// <summary>
+        /// 把一包 raw AAC 组装成 AudioAac 的负载：
+        ///   [0]     版本=1
+        ///   [1]     声道数（固定 2）
+        ///   [2]     audioProfileLevelIndication（编码器输出类型上的值，如 0x29 / 0x2B）
+        ///   [3]     保留=0
+        ///   [4..7]  采样率（Hz，int32）
+        ///   [8..11] 目标码率（bps，int32；编码器 avgBps*8）
+        ///   [12..15] 编码器 priming 采样帧数（解码端开头丢弃）
+        ///   [16..19] 本帧折算回来源端原始 PCM 的字节数（用于丢弃统计）
+        ///   [20..]  一包完整 raw AAC access unit
+        /// </summary>
+        public static byte[] Build(int sampleRate, int bitrate, byte profileLevel, int primingSamples,
+            int rawPcmEquivalentBytes, byte[] aac, int aacOffset, int aacCount)
+        {
+            var payload = new byte[HeaderSize + aacCount];
+            payload[0] = Version;
+            payload[1] = 2;
+            payload[2] = profileLevel;
+            payload[3] = 0;
+            WriteInt32(payload, 4, sampleRate);
+            WriteInt32(payload, 8, bitrate);
+            WriteInt32(payload, 12, primingSamples);
+            WriteInt32(payload, 16, rawPcmEquivalentBytes);
+            if (aacCount > 0 && aac != null) Buffer.BlockCopy(aac, aacOffset, payload, HeaderSize, aacCount);
+            return payload;
+        }
+
+        public static bool TryParse(byte[] data, int offset, int count, out AacStreamConfig config, out int payloadOffset, out int payloadCount)
+        {
+            config = null;
+            payloadOffset = 0;
+            payloadCount = 0;
+            if (data == null || count < HeaderSize || offset < 0 || offset + count > data.Length) return false;
+            if (data[offset] != Version) return false;
+            var channels = data[offset + 1];
+            if (channels != 2) return false;
+            var sampleRate = ReadInt32(data, offset + 4);
+            if (!AacCodec.IsSupportedSampleRate(sampleRate)) return false;
+            config = new AacStreamConfig
             {
-                case 3: predicted = prev1; break;
-                case 4: predicted = i == 1 ? prev1 : 2 * prev1 - prev2; break;
-                case 5: predicted = i < 3 ? prev1 : 3 * prev1 - 3 * prev2 + prev3; break;
-                default: predicted = i < 4 ? prev1 : 4 * prev1 - 6 * prev2 + 4 * prev3 - prev4; break;
+                SampleRate = sampleRate,
+                Channels = channels,
+                ProfileLevel = data[offset + 2],
+                Bitrate = ReadInt32(data, offset + 8),
+                PrimingSamples = ReadInt32(data, offset + 12),
+                RawBytesEquivalent = ReadInt32(data, offset + 16)
+            };
+            payloadOffset = offset + HeaderSize;
+            payloadCount = count - HeaderSize;
+            return true;
+        }
+
+        private static void WriteInt32(byte[] buffer, int offset, int value)
+        {
+            buffer[offset] = (byte)value;
+            buffer[offset + 1] = (byte)(value >> 8);
+            buffer[offset + 2] = (byte)(value >> 16);
+            buffer[offset + 3] = (byte)(value >> 24);
+        }
+
+        private static int ReadInt32(byte[] buffer, int offset)
+        {
+            return buffer[offset] | (buffer[offset + 1] << 8) | (buffer[offset + 2] << 16) | (buffer[offset + 3] << 24);
+        }
+    }
+
+    internal sealed class AacStreamConfig
+    {
+        public int SampleRate;
+        public int Channels;
+        public int Bitrate;
+        public byte ProfileLevel;
+        public int PrimingSamples;
+        /// <summary>本帧 AAC 折算回来源端原始 PCM 的字节数（服务端用于丢弃统计，这里只读出来核对）。</summary>
+        public int RawBytesEquivalent;
+    }
+
+    /// <summary>对 Media Foundation 的最小封装：常量、MFT 枚举激活、全局初始化。</summary>
+    internal static class AacMediaFoundation
+    {
+        public static readonly Guid MFMediaType_Audio = new Guid("73647561-0000-0010-8000-00aa00389b71");
+        public static readonly Guid MFAudioFormat_AAC = new Guid("00001610-0000-0010-8000-00aa00389b71");
+        public static readonly Guid MFAudioFormat_PCM = new Guid("00000001-0000-0010-8000-00aa00389b71");
+        public static readonly Guid MFAudioFormat_Float = new Guid("00000003-0000-0010-8000-00aa00389b71");
+
+        public static readonly Guid MF_MT_MAJOR_TYPE = new Guid("48eba18e-f8c9-4687-bf11-0a74c9f96a8f");
+        public static readonly Guid MF_MT_SUBTYPE = new Guid("f7e34c9a-42e8-4714-b74b-cb29d72c35e5");
+        public static readonly Guid MF_MT_AUDIO_BITS_PER_SAMPLE = new Guid("f2deb57f-40fa-4764-aa33-ed4f2d1ff669");
+        public static readonly Guid MF_MT_AUDIO_SAMPLES_PER_SECOND = new Guid("5faeeae7-0290-4c31-9e8a-c534f68d9dba");
+        public static readonly Guid MF_MT_AUDIO_NUM_CHANNELS = new Guid("37e48bf5-645e-4c5b-89de-ada9e29b696a");
+        public static readonly Guid MF_MT_AUDIO_AVG_BYTES_PER_SECOND = new Guid("1aab75c8-cfef-451c-ab95-ac034b8e1731");
+        public static readonly Guid MF_MT_AAC_PAYLOAD_TYPE = new Guid("bfbabe79-7434-4d1c-94f0-72a3b9e17188");
+        public static readonly Guid MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION = new Guid("7632f0e6-9538-4d61-acda-ea29c8c14456");
+        public static readonly Guid MF_MT_USER_DATA = new Guid("b6bc765f-4c3b-40a4-bd51-2535b66fe09d");
+        public static readonly Guid MFT_FRIENDLY_NAME_Attribute = new Guid("314ffbae-5b41-4c95-9c19-4e7d586face3");
+
+        public static readonly Guid MFT_CATEGORY_AUDIO_ENCODER = new Guid("91c64bd0-f91e-4d8c-9276-db248279d975");
+        public static readonly Guid MFT_CATEGORY_AUDIO_DECODER = new Guid("9ea73fb4-ef7a-4559-8d5d-719d8f0426c7");
+
+        public const int MF_E_TRANSFORM_NEED_MORE_INPUT = unchecked((int)0xC00D6D72);
+
+        private static readonly object startSync = new object();
+        private static bool started;
+
+        public static void EnsureStarted()
+        {
+            lock (startSync)
+            {
+                if (started) return;
+                MediaFoundationApi.Startup();
+                started = true;
             }
-            return OrderedFromPredictedValue(predicted);
+        }
+
+        public static IMFTransform ActivateTransform(Guid category, string friendlyNamePart)
+        {
+            EnsureStarted();
+            foreach (var activate in MediaFoundationApi.EnumerateTransforms(category))
+            {
+                string name = null;
+                try
+                {
+                    int length;
+                    activate.GetAllocatedString(MFT_FRIENDLY_NAME_Attribute, out name, out length);
+                }
+                catch (Exception)
+                {
+                    continue;
+                }
+                if (string.IsNullOrEmpty(name) || name.IndexOf(friendlyNamePart, StringComparison.OrdinalIgnoreCase) < 0) continue;
+                object obj;
+                activate.ActivateObject(typeof(IMFTransform).GUID, out obj);
+                return (IMFTransform)obj;
+            }
+            throw new InvalidOperationException("找不到 Windows 自带的 " + friendlyNamePart + "（Media Foundation 变换不可用）");
+        }
+
+        public static int GetUInt32(IMFMediaType type, Guid key)
+        {
+            int value;
+            type.GetUINT32(key, out value);
+            return value;
+        }
+
+        public static Guid GetGuid(IMFMediaType type, Guid key)
+        {
+            Guid value;
+            type.GetGUID(key, out value);
+            return value;
+        }
+
+        public static void Release(object comObject)
+        {
+            if (comObject == null) return;
+            try
+            {
+                if (Marshal.IsComObject(comObject)) Marshal.FinalReleaseComObject(comObject);
+            }
+            catch (Exception)
+            {
+            }
+        }
+    }
+
+    /// <summary>把任意 PCM 采集块转成 float32 双声道帧并做下采样（Lanczos 窗 sinc 插值）。</summary>
+    internal sealed class StereoPcmResampler
+    {
+        private const int HalfTaps = 16;
+        private readonly double step;
+        private readonly double cutoff;
+        private readonly List<float> left = new List<float>();
+        private readonly List<float> right = new List<float>();
+        private long baseFrame;
+        private long receivedFrames;
+        private double nextOutPos;
+
+        public StereoPcmResampler(int sourceRate, int targetRate)
+        {
+            if (sourceRate <= 0 || targetRate <= 0) throw new ArgumentOutOfRangeException();
+            step = (double)sourceRate / targetRate;
+            cutoff = Math.Min(1.0, (double)targetRate / sourceRate);
+        }
+
+        public void Append(float[] srcLeft, float[] srcRight, int count, Action<float, float> emit)
+        {
+            if (count <= 0) return;
+            for (var i = 0; i < count; i++)
+            {
+                left.Add(srcLeft[i]);
+                right.Add(srcRight[i]);
+            }
+            receivedFrames += count;
+
+            while (nextOutPos + HalfTaps < receivedFrames)
+            {
+                var i0 = (long)Math.Floor(nextOutPos);
+                var frac = nextOutPos - i0;
+                double sumL = 0, sumR = 0, weightSum = 0;
+                for (var k = -HalfTaps; k <= HalfTaps; k++)
+                {
+                    var x = k - frac;
+                    if (Math.Abs(x) >= HalfTaps) continue;
+                    var sinc = Math.Abs(x) < 1e-9 ? 1.0 : Math.Sin(Math.PI * cutoff * x) / (Math.PI * cutoff * x);
+                    var window = Math.Abs(x) < 1e-9 ? 1.0 : Math.Sin(Math.PI * x / HalfTaps) / (Math.PI * x / HalfTaps);
+                    var weight = cutoff * sinc * window;
+                    long idx = i0 + k;
+                    if (idx < 0) idx = 0;
+                    else if (idx >= receivedFrames) idx = receivedFrames - 1;
+                    var listIndex = (int)(idx - baseFrame);
+                    sumL += left[listIndex] * weight;
+                    sumR += right[listIndex] * weight;
+                    weightSum += weight;
+                }
+                if (Math.Abs(weightSum) < 1e-12)
+                {
+                    var center = (int)(Math.Max(0, Math.Min(receivedFrames - 1, i0)) - baseFrame);
+                    emit(left[center], right[center]);
+                }
+                else
+                {
+                    emit((float)(sumL / weightSum), (float)(sumR / weightSum));
+                }
+                nextOutPos += step;
+            }
+
+            // 丢掉不再会被任何未来输出点用到的历史帧
+            var keepFrom = (long)Math.Floor(nextOutPos) - HalfTaps - 2;
+            var drop = (int)(keepFrom - baseFrame);
+            if (drop > 0)
+            {
+                if (drop > left.Count) drop = left.Count;
+                left.RemoveRange(0, drop);
+                right.RemoveRange(0, drop);
+                baseFrame += drop;
+            }
         }
     }
 
     /// <summary>
-    /// 网络音频链路用的无损 PCM 压缩。
-    ///
-    /// 为什么不用 FLAC：WASAPI 共享模式采集出来的通常是 32-bit IEEE float（混合格式），
-    /// FLAC 只处理整数 PCM，要无损就得先找到精确的整数表示，反而绕远；而且这里每次只有
-    /// 约 10ms 一块数据，逐块压缩不能攒帧。所以自己做了一个很轻的编码：
-    ///
-    ///   逐声道取样本 → 在候选预测器里挑代价最小的一个 → 残差 zig-zag 成无符号数
-    ///   → Rice（Golomb-Rice）编码按位打包。
-    ///   整数 PCM 用有序整数域上的 0/一阶/二阶预测；float32 除了这三种还多试四种数值域外推
-    ///   （前值、二阶线性、三阶、四阶），先按真实的浮点数值外推、再圆整回 float32 映射到有序整数，
-    ///   这样跨指数段（例如正弦过零）残差不会在按位域里突然放大。
-    ///
-    /// float 的处理：把一个 32 位 IEEE float 的位模式按「有序整数」重新排列——
-    /// 符号位为 0 时翻转符号位，为 1 时按位取反。这样从 -∞ 到 +∞ 映射成单调递增的
-    /// 32 位无符号数，相邻采样在数值上的接近就变成整数上的接近，预测和差分才成立；
-    /// 解码时按同样的规则逆变换回来，32 位一个不差，是完全无损的。
-    ///
-    /// 帧负载布局（小端）：
-    ///   [0]      版本 = 1
-    ///   [1]      flags：bit0 = 1 表示 IEEE float 32
-    ///   [2]      bytesPerSample（每声道每采样占的字节数 1..4）
-    ///   [3]      channels（1..8）
-    ///   [4..7]   frameCount（每声道采样数）
-    ///   [8..11]  remainder（末尾凑不满一帧的原始字节数）
-    ///   [12..]   每个声道 2 字节：predictor（0..6），k（Rice 参数 0..34）
-    ///   随后是按位打包的码流（LSB 优先），最后是 remainder 个原始字节。
-    /// 每个声道：先写首采样的原始定宽值，其余写残差的 Rice 码。
-    ///
-    /// 压缩是逐块的、有界的：压出来不比原文小就由调用方改发原始帧，绝不会膨胀。
-    /// 编解码都不加锁也不共享状态：一条发送会话一个 PcmEncoder，一条接收会话一个 PcmDecoder。
+    /// 一条连接一个的 AAC 编码器。非线程安全：只在它所属会话的采集回调线程上使用。
     /// </summary>
-    internal sealed class PcmCompressionFormat
+    internal sealed class AacEncoder : IDisposable
     {
-        public readonly int BytesPerSample;
-        public readonly int Channels;
-        public readonly bool IsFloat;
+        private readonly IMFTransform transform;
+        private readonly IMFMediaType inputType;
+        private readonly IMFMediaType outputType;
+        private readonly int sourceRate;
+        private readonly int sourceChannels;
+        private readonly int sourceBytesPerSample;
+        private readonly bool sourceIsFloat;
+        private readonly int sourceBlockAlign;
+        private readonly MFT_OUTPUT_STREAM_INFO outputInfo;
+        private readonly byte[] frameBytes = new byte[AacCodec.SamplesPerFrame * 2 * 2];
+        private int frameFill;
+        private readonly StereoPcmResampler resampler;
+        private long submittedFrames;
+        private bool disposed;
 
-        public PcmCompressionFormat(int bytesPerSample, int channels, bool isFloat)
+        public int SampleRate { get; private set; }
+        public int Bitrate { get; private set; }
+        public byte ProfileLevel { get; private set; }
+        public int Channels { get { return 2; } }
+        public int RawBytesPerEncodedFrame { get; private set; }
+
+        private AacEncoder(IMFTransform transform, IMFMediaType inputType, IMFMediaType outputType,
+            int sourceRate, int sourceChannels, int sourceBytesPerSample, bool sourceIsFloat, int sourceBlockAlign,
+            int chosenRate, int bitrate, byte profileLevel, MFT_OUTPUT_STREAM_INFO outputInfo)
         {
-            BytesPerSample = bytesPerSample;
-            Channels = channels;
-            IsFloat = isFloat;
+            this.transform = transform;
+            this.inputType = inputType;
+            this.outputType = outputType;
+            this.sourceRate = sourceRate;
+            this.sourceChannels = sourceChannels;
+            this.sourceBytesPerSample = sourceBytesPerSample;
+            this.sourceIsFloat = sourceIsFloat;
+            this.sourceBlockAlign = sourceBlockAlign;
+            SampleRate = chosenRate;
+            Bitrate = bitrate;
+            ProfileLevel = profileLevel;
+            this.outputInfo = outputInfo;
+            if (chosenRate != sourceRate) resampler = new StereoPcmResampler(sourceRate, chosenRate);
+            RawBytesPerEncodedFrame = (int)Math.Round((double)AacCodec.SamplesPerFrame * SourceBytesPerSecond / chosenRate);
         }
 
-        public int BlockAlign { get { return BytesPerSample * Channels; } }
+        private int SourceBytesPerSecond { get { return sourceRate * sourceBlockAlign; } }
 
-        /// <summary>判断一个采集格式能不能吃这套编码；不支持的格式返回 null，调用方回退原始 PCM。</summary>
-        public static PcmCompressionFormat FromWaveFormat(WaveFormat format)
+        /// <summary>
+        /// 按来源采集格式与播放端最高可接受采样率建编码器。格式不支持或没有任何可用采样率时返回 null 并说明原因。
+        /// </summary>
+        public static AacEncoder TryCreate(WaveFormat sourceFormat, int playbackMaxSampleRate, out string error)
         {
-            if (format == null) return null;
-            var channels = format.Channels;
-            if (channels < 1 || channels > 8) return null;
-            var blockAlign = format.BlockAlign;
-            if (blockAlign <= 0 || blockAlign % channels != 0) return null;
+            error = null;
+            if (sourceFormat == null) { error = "没有来源格式"; return null; }
+            var rate = sourceFormat.SampleRate;
+            var channels = sourceFormat.Channels;
+            if (rate <= 0 || channels < 1 || channels > 2)
+            {
+                error = "来源声道数或采样率不在 AAC 支持范围（" + channels + " 声道 " + rate + " Hz）";
+                return null;
+            }
+            var blockAlign = sourceFormat.BlockAlign;
+            if (blockAlign <= 0 || blockAlign % channels != 0)
+            {
+                error = "来源 PCM 块对齐不合法";
+                return null;
+            }
             var bytesPerSample = blockAlign / channels;
-            if (bytesPerSample < 1 || bytesPerSample > 4) return null;
-
             bool isFloat;
-            var extensible = format as WaveFormatExtensible;
-            if (extensible != null)
+            try
             {
-                if (extensible.SubFormat == AudioSubTypes.IeeeFloat) isFloat = true;
-                else if (extensible.SubFormat == AudioSubTypes.Pcm) isFloat = false;
-                else return null;
-            }
-            else
-            {
-                if (format.WaveFormatTag == AudioEncoding.IeeeFloat) isFloat = true;
-                else if (format.WaveFormatTag == AudioEncoding.Pcm) isFloat = false;
-                else return null;
-            }
-            if (isFloat && bytesPerSample != 4) return null;
-            return new PcmCompressionFormat(bytesPerSample, channels, isFloat);
-        }
-    }
-
-    internal sealed class PcmEncoder
-    {
-        private const int CodecVersion = 1;
-
-        private readonly PcmCompressionFormat format;
-        private readonly int[] predictors;
-        private readonly int[] riceK;
-        private long[] values;
-        private float[] floatValues;
-        private long[] residuals;
-        private readonly BitWriter writer = new BitWriter();
-
-        public PcmCompressionFormat Format { get { return format; } }
-
-        private PcmEncoder(PcmCompressionFormat format)
-        {
-            this.format = format;
-            predictors = new int[format.Channels];
-            riceK = new int[format.Channels];
-        }
-
-        /// <summary>按采集格式建编码器；格式不在支持范围时返回 null。</summary>
-        public static PcmEncoder TryCreate(WaveFormat format)
-        {
-            var descriptor = PcmCompressionFormat.FromWaveFormat(format);
-            return descriptor == null ? null : new PcmEncoder(descriptor);
-        }
-
-        /// <summary>
-        /// 把一块 PCM 编成压缩负载。返回的字节数若不小于原始长度，调用方应改发原始帧。
-        /// 编码失败（数据长度不合法等）返回 null。
-        /// </summary>
-        public byte[] Encode(byte[] pcm, int offset, int count)
-        {
-            if (pcm == null || offset < 0 || count <= 0 || offset + count > pcm.Length) return null;
-            var blockAlign = format.BlockAlign;
-            var frameCount = count / blockAlign;
-            if (frameCount <= 0) return null;
-            var remainder = count - frameCount * blockAlign;
-
-            if (values == null || values.Length < frameCount)
-            {
-                values = new long[frameCount];
-                residuals = new long[frameCount];
-                if (format.IsFloat) floatValues = new float[frameCount];
-            }
-
-            // 第一遍：为每个声道选预测阶数与其 Rice 参数
-            for (var c = 0; c < format.Channels; c++)
-            {
-                ExtractChannel(pcm, offset, frameCount, c, values, floatValues);
-                var bestPredictor = 0;
-                var bestK = 0;
-                var bestCost = double.MaxValue;
-                // 浮点声道在数值有限时才启用数值域预测（3..6）；出现 NaN/Inf 时只用在有序整数域上做预测（0..2）
-                var maxPredictor = format.IsFloat && AllFinite(floatValues, frameCount) ? 6 : 2;
-                for (var predictor = 0; predictor <= maxPredictor; predictor++)
+                var extensible = sourceFormat as WaveFormatExtensible;
+                if (extensible != null)
                 {
-                    FillResiduals(values, floatValues, frameCount, predictor, residuals);
-                    int k;
-                    var cost = ChooseRice(residuals, frameCount, out k);
-                    if (cost < bestCost)
-                    {
-                        bestCost = cost;
-                        bestPredictor = predictor;
-                        bestK = k;
-                    }
-                }
-                predictors[c] = bestPredictor;
-                riceK[c] = bestK;
-            }
-
-            // 第二遍：写负载
-            writer.Reset();
-            writer.WriteBits(CodecVersion, 8);
-            writer.WriteBits(format.IsFloat ? 1UL : 0UL, 8);
-            writer.WriteBits((ulong)format.BytesPerSample, 8);
-            writer.WriteBits((ulong)format.Channels, 8);
-            writer.WriteBits((ulong)(uint)frameCount, 32);
-            writer.WriteBits((ulong)(uint)remainder, 32);
-            for (var c = 0; c < format.Channels; c++)
-            {
-                writer.WriteBits((ulong)predictors[c], 8);
-                writer.WriteBits((ulong)riceK[c], 8);
-            }
-
-            var sampleBits = format.BytesPerSample * 8;
-            for (var c = 0; c < format.Channels; c++)
-            {
-                ExtractChannel(pcm, offset, frameCount, c, values, floatValues);
-                FillResiduals(values, floatValues, frameCount, predictors[c], residuals);
-                writer.WriteBits((ulong)values[0], sampleBits);
-                var k = riceK[c];
-                for (var i = 1; i < frameCount; i++)
-                {
-                    WriteRice(ZigZag(residuals[i]), k);
-                }
-            }
-
-            // 位流收尾到字节边界，再补上末尾凑不满一帧的原始字节
-            writer.Flush();
-            var tail = offset + frameCount * blockAlign;
-            for (var i = 0; i < remainder; i++) writer.WriteBits(pcm[tail + i], 8);
-            writer.Flush();
-            return writer.ToArray();
-        }
-
-        private static ulong ZigZag(long value)
-        {
-            return (ulong)((value << 1) ^ (value >> 63));
-        }
-
-        private void ExtractChannel(byte[] pcm, int offset, int frameCount, int channel, long[] target, float[] targetFloat)
-        {
-            var pos = offset + channel * format.BytesPerSample;
-            var stride = format.BlockAlign;
-            if (format.IsFloat)
-            {
-                for (var i = 0; i < frameCount; i++)
-                {
-                    var bits = (uint)(pcm[pos] | (pcm[pos + 1] << 8) | (pcm[pos + 2] << 16) | (pcm[pos + 3] << 24));
-                    // 有序映射：负数按位取反，非负数翻转符号位。结果落在 0..2^32-1，单调递增。
-                    target[i] = AudioFloatOrdering.ToOrdered(bits);
-                    if (targetFloat != null) targetFloat[i] = BitConverter.ToSingle(pcm, pos);
-                    pos += stride;
-                }
-            }
-            else
-            {
-                for (var i = 0; i < frameCount; i++)
-                {
-                    long value;
-                    switch (format.BytesPerSample)
-                    {
-                        case 1: value = (sbyte)pcm[pos]; break;
-                        case 2: value = (short)(pcm[pos] | (pcm[pos + 1] << 8)); break;
-                        case 3:
-                            value = pcm[pos] | (pcm[pos + 1] << 8) | (pcm[pos + 2] << 16);
-                            if ((value & 0x800000) != 0) value |= ~0xFFFFFFL;
-                            break;
-                        default:
-                            value = (int)(pcm[pos] | (pcm[pos + 1] << 8) | (pcm[pos + 2] << 16) | (pcm[pos + 3] << 24));
-                            break;
-                    }
-                    target[i] = value;
-                    pos += stride;
-                }
-            }
-        }
-
-        private static bool AllFinite(float[] values, int frameCount)
-        {
-            for (var i = 0; i < frameCount; i++)
-            {
-                var v = values[i];
-                if (float.IsNaN(v) || float.IsInfinity(v)) return false;
-            }
-            return true;
-        }
-
-        /// <summary>predictor 0..2：在有序整数 / 整数样本上预测；3..6：在数值域预测（仅 float32）。</summary>
-        private static void FillResiduals(long[] values, float[] floatValues, int frameCount, int predictor, long[] residuals)
-        {
-            if (frameCount <= 1) return;
-            if (predictor >= 3)
-            {
-                double prev1 = floatValues[0], prev2 = 0, prev3 = 0, prev4 = 0;
-                for (var i = 1; i < frameCount; i++)
-                {
-                    var predicted = AudioFloatOrdering.PredictOrdered(predictor, i, prev1, prev2, prev3, prev4);
-                    residuals[i] = values[i] - predicted;
-                    prev4 = prev3;
-                    prev3 = prev2;
-                    prev2 = prev1;
-                    prev1 = floatValues[i];
-                }
-                return;
-            }
-
-            var prev = values[0];
-            long prevPrevious = 0;
-            if (predictor == 0)
-            {
-                for (var i = 1; i < frameCount; i++) residuals[i] = values[i];
-                return;
-            }
-            if (predictor == 1)
-            {
-                // 一阶预测：用前一个采样预测当前采样，预测值要随每个采样递进
-                for (var i = 1; i < frameCount; i++)
-                {
-                    residuals[i] = values[i] - prev;
-                    prev = values[i];
-                }
-                return;
-            }
-            for (var i = 1; i < frameCount; i++)
-            {
-                var predicted = i == 1 ? prev : 2 * prev - prevPrevious;
-                residuals[i] = values[i] - predicted;
-                prevPrevious = prev;
-                prev = values[i];
-            }
-        }
-
-        private static double ChooseRice(long[] residuals, int frameCount, out int bestK)
-        {
-            bestK = 0;
-            var n = frameCount - 1;
-            if (n <= 0) return 0;
-            double sum = 0;
-            for (var i = 1; i < frameCount; i++) sum += ZigZag(residuals[i]);
-            var mean = sum / n;
-            var estimate = 0;
-            if (mean >= 1)
-            {
-                estimate = (int)Math.Floor(Math.Log(mean, 2));
-                if (estimate > 34) estimate = 34;
-            }
-            var lo = Math.Max(0, estimate - 2);
-            var hi = Math.Min(34, estimate + 2);
-            var best = double.MaxValue;
-            for (var k = lo; k <= hi; k++)
-            {
-                double cost = 0;
-                for (var i = 1; i < frameCount; i++)
-                {
-                    var u = ZigZag(residuals[i]);
-                    cost += (double)(u >> k) + 1 + k;
-                }
-                if (cost < best)
-                {
-                    best = cost;
-                    bestK = k;
-                }
-            }
-            return best;
-        }
-
-        private void WriteRice(ulong value, int k)
-        {
-            var quotient = value >> k;
-            while (quotient >= 32)
-            {
-                writer.WriteBits(0, 32);
-                quotient -= 32;
-            }
-            if (quotient > 0) writer.WriteBits(0, (int)quotient);
-            writer.WriteBits(1, 1);
-            if (k > 0) writer.WriteBits(value & ((1UL << k) - 1), k);
-        }
-    }
-
-    internal sealed class PcmDecoder
-    {
-        private readonly int[] predictors = new int[8];
-        private readonly int[] riceK = new int[8];
-        private byte[] output;
-        private readonly BitReader reader = new BitReader();
-        private bool isFloatFormat;
-        private int bytesPerSample;
-
-        /// <summary>
-        /// 解一帧压缩负载。返回值是内部复用的缓冲，长度见 decodedLength；调用方须在下次 Decode 前用完。
-        /// 负载不合法时抛 InvalidDataException——连接上的数据已经不可信，只能让上层断开重连。
-        /// </summary>
-        public byte[] Decode(byte[] payload, int offset, int count, out int decodedLength)
-        {
-            decodedLength = 0;
-            if (payload == null || offset < 0 || count < 12 || offset + count > payload.Length)
-                throw new InvalidDataException("音频压缩帧太短");
-
-            var version = payload[offset];
-            if (version != 1) throw new InvalidDataException("音频压缩帧版本不支持：" + version);
-            var isFloat = (payload[offset + 1] & 1) != 0;
-            var sampleBytes = payload[offset + 2];
-            var channels = payload[offset + 3];
-            isFloatFormat = isFloat;
-            bytesPerSample = sampleBytes;
-            if (bytesPerSample < 1 || bytesPerSample > 4 || channels < 1 || channels > 8)
-                throw new InvalidDataException("音频压缩帧的格式字段不合法");
-            var frameCount = (int)((uint)(payload[offset + 4] | (payload[offset + 5] << 8) | (payload[offset + 6] << 16) | (payload[offset + 7] << 24)));
-            var remainder = (int)((uint)(payload[offset + 8] | (payload[offset + 9] << 8) | (payload[offset + 10] << 16) | (payload[offset + 11] << 24)));
-            if (frameCount < 0 || remainder < 0 || remainder >= channels * bytesPerSample)
-                throw new InvalidDataException("音频压缩帧的采样数不合法");
-            var headerBytes = 12 + channels * 2;
-            if (count < headerBytes + remainder) throw new InvalidDataException("音频压缩帧头部不完整");
-
-            var blockAlign = channels * bytesPerSample;
-            var totalBytes = frameCount * blockAlign + remainder;
-            if (output == null || output.Length < totalBytes) output = new byte[totalBytes];
-
-            var planPos = offset + 12;
-            for (var c = 0; c < channels; c++)
-            {
-                var predictor = payload[planPos + c * 2];
-                var k = payload[planPos + c * 2 + 1];
-                if (predictor > 6 || (predictor > 2 && !isFloat) || k > 34)
-                    throw new InvalidDataException("音频压缩帧的预测参数不合法");
-                predictors[c] = predictor;
-                riceK[c] = k;
-            }
-
-            var bitStart = offset + headerBytes;
-            var bitEnd = offset + count - remainder;
-            if (bitEnd < bitStart) throw new InvalidDataException("音频压缩帧的码流长度不合法");
-            reader.Reset(payload, bitStart, bitEnd);
-
-            var sampleBits = bytesPerSample * 8;
-            for (var c = 0; c < channels; c++)
-            {
-                ulong raw;
-                if (!reader.ReadBits(sampleBits, out raw)) throw new InvalidDataException("音频压缩帧码流过短");
-                long value;
-                if (isFloat)
-                {
-                    value = (long)raw; // 有序映射值本身是 0..2^32-1 的无符号数
+                    if (extensible.SubFormat == AudioSubTypes.IeeeFloat) isFloat = true;
+                    else if (extensible.SubFormat == AudioSubTypes.Pcm) isFloat = false;
+                    else { error = "来源编码不是 PCM/IEEE float"; return null; }
                 }
                 else
                 {
-                    var shift = 64 - sampleBits;
-                    value = (long)(raw << shift) >> shift; // 符号扩展回有符号整数
+                    if (sourceFormat.WaveFormatTag == AudioEncoding.IeeeFloat) isFloat = true;
+                    else if (sourceFormat.WaveFormatTag == AudioEncoding.Pcm) isFloat = false;
+                    else { error = "来源编码不是 PCM/IEEE float"; return null; }
                 }
-                WriteSample(value, c, 0, blockAlign);
+            }
+            catch (Exception e)
+            {
+                error = "读取来源编码失败：" + e.Message;
+                return null;
+            }
+            if (isFloat && bytesPerSample != 4) { error = "只支持 32 位 float 来源"; return null; }
+            if (!isFloat && (bytesPerSample < 2 || bytesPerSample > 4)) { error = "只支持 16/24/32 位整数 PCM 来源"; return null; }
 
-                long prev1 = value;
-                long prev2 = 0;
-                // 数值域预测需要最近解码出的几个浮点值，且必须与编码端的递推完全一致
-                double history1 = isFloat ? (double)AudioFloatOrdering.ValueFromOrdered(value) : 0;
-                double history2 = 0, history3 = 0, history4 = 0;
-                var predictor = predictors[c];
-                var k = riceK[c];
-                for (var i = 1; i < frameCount; i++)
+            var chosenRate = AacCodec.ChooseSampleRate(rate, playbackMaxSampleRate);
+            if (chosenRate == 0)
+            {
+                error = "没有同时不超过来源端(" + rate + " Hz)与播放端(" + playbackMaxSampleRate + " Hz)的 AAC 采样率";
+                return null;
+            }
+
+            IMFTransform mft = null;
+            IMFMediaType outType = null;
+            IMFMediaType inType = null;
+            try
+            {
+                mft = AacMediaFoundation.ActivateTransform(AacMediaFoundation.MFT_CATEGORY_AUDIO_ENCODER, "AAC");
+                int bestBps = -1;
+                byte profile = 0;
+                for (var i = 0; i < 1000; i++)
                 {
-                    var residual = reader.ReadRice(k);
-                    long predicted;
-                    if (predictor == 0) predicted = 0;
-                    else if (predictor == 1) predicted = prev1;
-                    else if (predictor == 2) predicted = i == 1 ? prev1 : 2 * prev1 - prev2;
-                    else predicted = AudioFloatOrdering.PredictOrdered(predictor, i, history1, history2, history3, history4);
-                    value = predicted + residual;
-                    if (isFloat && (value < 0 || value > 0xFFFFFFFFL))
-                        throw new InvalidDataException("音频压缩帧的浮点值越界：声道 " + c + " 样本 " + i + " 值 " + value + "（预测阶数 " + predictor + "，k=" + k + "）");
-                    WriteSample(value, c, i, blockAlign);
-                    prev2 = prev1;
-                    prev1 = value;
-                    if (predictor >= 3)
+                    IMFMediaType mt;
+                    try { mft.GetOutputAvailableType(0, i, out mt); }
+                    catch (Exception) { break; }
+                    if (AacMediaFoundation.GetUInt32(mt, AacMediaFoundation.MF_MT_AUDIO_SAMPLES_PER_SECOND) != chosenRate) continue;
+                    if (AacMediaFoundation.GetUInt32(mt, AacMediaFoundation.MF_MT_AUDIO_NUM_CHANNELS) != 2) continue;
+                    if (AacMediaFoundation.GetUInt32(mt, AacMediaFoundation.MF_MT_AAC_PAYLOAD_TYPE) != 0) continue;
+                    var bps = AacMediaFoundation.GetUInt32(mt, AacMediaFoundation.MF_MT_AUDIO_AVG_BYTES_PER_SECOND);
+                    if (bps > bestBps)
                     {
-                        history4 = history3;
-                        history3 = history2;
-                        history2 = history1;
-                        history1 = (double)AudioFloatOrdering.ValueFromOrdered(value);
+                        bestBps = bps;
+                        profile = (byte)AacMediaFoundation.GetUInt32(mt, AacMediaFoundation.MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION);
+                        if (outType != null) AacMediaFoundation.Release(outType);
+                        outType = mt;
                     }
                 }
-            }
+                if (outType == null) { error = "编码器没有 " + chosenRate + " Hz 双声道 raw AAC 输出类型"; return null; }
+                mft.SetOutputType(0, outType, 0);
 
-            if (remainder > 0)
-            {
-                Buffer.BlockCopy(payload, bitEnd, output, frameCount * blockAlign, remainder);
+                for (var i = 0; i < 1000; i++)
+                {
+                    IMFMediaType mt;
+                    try { mft.GetInputAvailableType(0, i, out mt); }
+                    catch (Exception) { break; }
+                    if (AacMediaFoundation.GetUInt32(mt, AacMediaFoundation.MF_MT_AUDIO_SAMPLES_PER_SECOND) != chosenRate) continue;
+                    if (AacMediaFoundation.GetUInt32(mt, AacMediaFoundation.MF_MT_AUDIO_NUM_CHANNELS) != 2) continue;
+                    if (AacMediaFoundation.GetGuid(mt, AacMediaFoundation.MF_MT_SUBTYPE) != AacMediaFoundation.MFAudioFormat_PCM) continue;
+                    inType = mt;
+                    break;
+                }
+                if (inType == null) { error = "编码器没有 " + chosenRate + " Hz 双声道 PCM 输入类型"; return null; }
+                mft.SetInputType(0, inType, 0);
+
+                MFT_OUTPUT_STREAM_INFO outInfo;
+                mft.GetOutputStreamInfo(0, out outInfo);
+                mft.ProcessMessage(MFT_MESSAGE_TYPE.MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, IntPtr.Zero);
+                mft.ProcessMessage(MFT_MESSAGE_TYPE.MFT_MESSAGE_NOTIFY_START_OF_STREAM, IntPtr.Zero);
+
+                var encoder = new AacEncoder(mft, inType, outType, rate, channels, bytesPerSample, isFloat, blockAlign,
+                    chosenRate, bestBps * 8, profile, outInfo);
+                return encoder;
             }
-            decodedLength = totalBytes;
-            return output;
+            catch (Exception e)
+            {
+                error = "创建 AAC 编码器失败：" + e.Message;
+                AacMediaFoundation.Release(outType);
+                AacMediaFoundation.Release(inType);
+                AacMediaFoundation.Release(mft);
+                return null;
+            }
         }
 
-        private void WriteSample(long value, int channel, int frameIndex, int blockAlign)
+        /// <summary>
+        /// 编入一块来源 PCM。返回这一步产出的 raw AAC 包（可能为空：编码器要先攒满 1024 采样，且开头有 ~2 帧延迟）。
+        /// 抛异常表示编码器已不可用，调用方应停用本条连接的 AAC 并回退。
+        /// </summary>
+        public List<byte[]> Encode(byte[] pcm, int offset, int count)
         {
-            var pos = frameIndex * blockAlign + channel * bytesPerSample;
-            if (isFloatFormat)
+            if (disposed) throw new ObjectDisposedException("AacEncoder");
+            var packets = new List<byte[]>();
+            if (pcm == null || count <= 0) return packets;
+            var frames = count / sourceBlockAlign;
+            if (frames <= 0) return packets;
+            var left = new float[frames];
+            var right = new float[frames];
+            for (var i = 0; i < frames; i++)
             {
-                var ordered = (uint)value;
-                var bits = (ordered & 0x80000000u) != 0 ? ordered ^ 0x80000000u : ~ordered;
-                output[pos] = (byte)bits;
-                output[pos + 1] = (byte)(bits >> 8);
-                output[pos + 2] = (byte)(bits >> 16);
-                output[pos + 3] = (byte)(bits >> 24);
+                var pos = offset + i * sourceBlockAlign;
+                float l, r;
+                if (sourceChannels == 1)
+                {
+                    l = r = ReadSample(pcm, pos);
+                }
+                else
+                {
+                    l = ReadSample(pcm, pos);
+                    r = ReadSample(pcm, pos + sourceBytesPerSample);
+                }
+                left[i] = l;
+                right[i] = r;
+            }
+            if (resampler == null)
+            {
+                for (var i = 0; i < frames; i++) AppendStereoFrame(left[i], right[i], packets);
             }
             else
             {
-                var bits = (ulong)value;
-                for (var b = 0; b < bytesPerSample; b++) output[pos + b] = (byte)(bits >> (8 * b));
+                resampler.Append(left, right, frames, delegate(float l, float r) { AppendStereoFrame(l, r, packets); });
             }
-        }
-    }
-
-    /// <summary>按位写的缓冲。位序 LSB 优先，字节内低位先进。</summary>
-    internal sealed class BitWriter
-    {
-        private byte[] buffer = new byte[256];
-        private int bytePos;
-        private int bitCount;
-        private ulong acc;
-
-        public void Reset()
-        {
-            bytePos = 0;
-            bitCount = 0;
-            acc = 0;
+            return packets;
         }
 
-        public void WriteBits(ulong value, int count)
+        private float ReadSample(byte[] data, int pos)
         {
-            if (count <= 0) return;
-            if (count < 64) value &= (1UL << count) - 1;
-            acc |= value << bitCount;
-            bitCount += count;
-            while (bitCount >= 8)
+            if (sourceIsFloat)
             {
-                if (bytePos >= buffer.Length) Array.Resize(ref buffer, buffer.Length * 2);
-                buffer[bytePos++] = (byte)acc;
-                acc >>= 8;
-                bitCount -= 8;
+                return BitConverter.ToSingle(data, pos);
             }
-        }
-
-        public void Flush()
-        {
-            if (bitCount > 0)
+            if (sourceBytesPerSample == 2)
             {
-                if (bytePos >= buffer.Length) Array.Resize(ref buffer, buffer.Length * 2);
-                buffer[bytePos++] = (byte)acc;
-                acc = 0;
-                bitCount = 0;
+                return BitConverter.ToInt16(data, pos) / 32768f;
             }
-        }
-
-        public byte[] ToArray()
-        {
-            var result = new byte[bytePos];
-            Buffer.BlockCopy(buffer, 0, result, 0, bytePos);
-            return result;
-        }
-    }
-
-    /// <summary>按位读的缓冲，与 BitWriter 对应。</summary>
-    internal sealed class BitReader
-    {
-        private byte[] data;
-        private int pos;
-        private int end;
-        private ulong acc;
-        private int bits;
-
-        public void Reset(byte[] source, int start, int end)
-        {
-            data = source;
-            pos = start;
-            this.end = end;
-            acc = 0;
-            bits = 0;
-        }
-
-        public bool ReadBits(int count, out ulong value)
-        {
-            value = 0;
-            if (count <= 0) return true;
-            while (bits < count)
+            if (sourceBytesPerSample == 3)
             {
-                if (pos >= end) return false;
-                acc |= (ulong)data[pos++] << bits;
-                bits += 8;
+                var value = data[pos] | (data[pos + 1] << 8) | ((sbyte)data[pos + 2] << 16);
+                return value / 8388608f;
             }
-            value = acc & ((1UL << count) - 1);
-            acc >>= count;
-            bits -= count;
-            return true;
+            return BitConverter.ToInt32(data, pos) / 2147483648f;
         }
 
-        public long ReadRice(int k)
+        private void AppendStereoFrame(float l, float r, List<byte[]> packets)
         {
-            ulong quotient = 0;
+            if (float.IsNaN(l)) l = 0; else if (l > 1f) l = 1f; else if (l < -1f) l = -1f;
+            if (float.IsNaN(r)) r = 0; else if (r > 1f) r = 1f; else if (r < -1f) r = -1f;
+            var i16L = (short)Math.Max(-32768, Math.Min(32767, (int)(l * 32767f)));
+            var i16R = (short)Math.Max(-32768, Math.Min(32767, (int)(r * 32767f)));
+            var p = frameFill;
+            frameBytes[p] = (byte)i16L; frameBytes[p + 1] = (byte)(i16L >> 8);
+            frameBytes[p + 2] = (byte)i16R; frameBytes[p + 3] = (byte)(i16R >> 8);
+            frameFill += 4;
+            if (frameFill >= frameBytes.Length)
+            {
+                frameFill = 0;
+                SubmitFrame(packets);
+            }
+        }
+
+        private void SubmitFrame(List<byte[]> packets)
+        {
+            var sample = MediaFoundationApi.CreateSample();
+            var memory = MediaFoundationApi.CreateMemoryBuffer(frameBytes.Length);
+            try
+            {
+                IntPtr ptr; int maxLen, curLen;
+                memory.Lock(out ptr, out maxLen, out curLen);
+                Marshal.Copy(frameBytes, 0, ptr, frameBytes.Length);
+                memory.Unlock();
+                memory.SetCurrentLength(frameBytes.Length);
+                sample.AddBuffer(memory);
+                var duration = (long)AacCodec.SamplesPerFrame * 10000000L / SampleRate;
+                sample.SetSampleTime(submittedFrames * duration);
+                sample.SetSampleDuration(duration);
+                submittedFrames++;
+                transform.ProcessInput(0, sample, 0);
+            }
+            finally
+            {
+                AacMediaFoundation.Release(memory);
+                AacMediaFoundation.Release(sample);
+            }
+            DrainOutputs(packets);
+        }
+
+        private void DrainOutputs(List<byte[]> packets)
+        {
             while (true)
             {
-                ulong bit;
-                if (!ReadBits(1, out bit)) throw new InvalidDataException("音频压缩帧码流过短");
-                if (bit != 0) break;
-                quotient++;
-                if (quotient > (1UL << 40)) throw new InvalidDataException("音频压缩帧码流损坏");
+                var outSample = MediaFoundationApi.CreateSample();
+                var outMemory = MediaFoundationApi.CreateMemoryBuffer(Math.Max(outputInfo.cbSize, 8192));
+                outSample.AddBuffer(outMemory);
+                try
+                {
+                    var buffers = new MFT_OUTPUT_DATA_BUFFER[1];
+                    buffers[0].dwStreamID = 0;
+                    buffers[0].pSample = outSample;
+                    _MFT_PROCESS_OUTPUT_STATUS status;
+                    var hr = transform.ProcessOutput(_MFT_PROCESS_OUTPUT_FLAGS.None, 1, buffers, out status);
+                    if (hr == AacMediaFoundation.MF_E_TRANSFORM_NEED_MORE_INPUT) break;
+                    if (hr != 0) throw new COMException("AAC 编码器 ProcessOutput 失败", hr);
+                    if (buffers[0].pSample == null) break;
+                    IMFMediaBuffer contiguous;
+                    buffers[0].pSample.ConvertToContiguousBuffer(out contiguous);
+                    try
+                    {
+                        int len; contiguous.GetCurrentLength(out len);
+                        if (len > 0)
+                        {
+                            IntPtr ptr; int maxLen, curLen;
+                            contiguous.Lock(out ptr, out maxLen, out curLen);
+                            var bytes = new byte[len];
+                            Marshal.Copy(ptr, bytes, 0, len);
+                            contiguous.Unlock();
+                            packets.Add(bytes);
+                        }
+                    }
+                    finally
+                    {
+                        AacMediaFoundation.Release(contiguous);
+                    }
+                }
+                finally
+                {
+                    AacMediaFoundation.Release(outMemory);
+                    AacMediaFoundation.Release(outSample);
+                }
             }
-            ulong remainder = 0;
-            if (k > 0 && !ReadBits(k, out remainder)) throw new InvalidDataException("音频压缩帧码流过短");
-            if (quotient > (ulong.MaxValue >> k)) throw new InvalidDataException("音频压缩帧码流损坏");
-            var u = (quotient << k) | remainder;
-            return (long)((u >> 1) ^ (ulong)-(long)(u & 1));
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            try { transform.ProcessMessage(MFT_MESSAGE_TYPE.MFT_MESSAGE_NOTIFY_END_OF_STREAM, IntPtr.Zero); } catch (Exception) { }
+            try { transform.ProcessMessage(MFT_MESSAGE_TYPE.MFT_MESSAGE_NOTIFY_END_STREAMING, IntPtr.Zero); } catch (Exception) { }
+            AacMediaFoundation.Release(inputType);
+            AacMediaFoundation.Release(outputType);
+            AacMediaFoundation.Release(transform);
+        }
+    }
+
+    /// <summary>
+    /// 一条接收连接一个的 AAC 解码器。输出恒为 float32 双声道，采样率由调用方按帧头传入。
+    /// 非线程安全：只在接收读循环线程上使用。
+    /// </summary>
+    internal sealed class AacDecoder : IDisposable
+    {
+        private readonly IMFTransform transform;
+        private readonly IMFMediaType inputType;
+        private readonly IMFMediaType outputType;
+        private readonly MFT_OUTPUT_STREAM_INFO outputInfo;
+        private readonly int sampleRate;
+        private readonly int channels;
+        private int primingRemaining;
+        private long packetIndex;
+        private bool disposed;
+
+        public int SampleRate { get { return sampleRate; } }
+        public int Channels { get { return channels; } }
+
+        public AacDecoder(int sampleRate, int channels, int bitrate, byte profileLevel, int primingSamples)
+        {
+            if (!AacCodec.IsSupportedSampleRate(sampleRate)) throw new ArgumentOutOfRangeException("sampleRate");
+            if (channels != 2) throw new ArgumentOutOfRangeException("channels");
+            this.sampleRate = sampleRate;
+            this.channels = channels;
+            primingRemaining = Math.Max(0, primingSamples);
+
+            int[] freqTable = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350 };
+            var freqIdx = Array.IndexOf(freqTable, sampleRate);
+            if (freqIdx < 0) throw new ArgumentOutOfRangeException("sampleRate");
+            var asc = (2 << 11) | (freqIdx << 7) | (channels << 3);
+            var userData = new byte[]
+            {
+                0, 0, profileLevel, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                (byte)(asc >> 8), (byte)(asc & 0xFF)
+            };
+
+            IMFTransform mft = null;
+            IMFMediaType inType = null;
+            IMFMediaType outType = null;
+            try
+            {
+                mft = AacMediaFoundation.ActivateTransform(AacMediaFoundation.MFT_CATEGORY_AUDIO_DECODER, "AAC");
+                inType = MediaFoundationApi.CreateMediaType();
+                inType.SetGUID(AacMediaFoundation.MF_MT_MAJOR_TYPE, AacMediaFoundation.MFMediaType_Audio);
+                inType.SetGUID(AacMediaFoundation.MF_MT_SUBTYPE, AacMediaFoundation.MFAudioFormat_AAC);
+                inType.SetUINT32(AacMediaFoundation.MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate);
+                inType.SetUINT32(AacMediaFoundation.MF_MT_AUDIO_NUM_CHANNELS, channels);
+                inType.SetUINT32(AacMediaFoundation.MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
+                inType.SetUINT32(AacMediaFoundation.MF_MT_AAC_PAYLOAD_TYPE, 0);
+                inType.SetUINT32(AacMediaFoundation.MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, profileLevel);
+                inType.SetBlob(AacMediaFoundation.MF_MT_USER_DATA, userData, userData.Length);
+                try { mft.SetInputType(0, inType, 0); }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException("AAC 解码器拒绝输入类型：rate=" + sampleRate + " ch=" + channels
+                        + " profile=0x" + profileLevel.ToString("X2") + " asc=0x" + asc.ToString("X4")
+                        + " userData=" + BitConverter.ToString(userData) + "：", ex);
+                }
+
+                for (var i = 0; i < 1000; i++)
+                {
+                    IMFMediaType mt;
+                    try { mft.GetOutputAvailableType(0, i, out mt); }
+                    catch (Exception) { break; }
+                    if (AacMediaFoundation.GetUInt32(mt, AacMediaFoundation.MF_MT_AUDIO_SAMPLES_PER_SECOND) != sampleRate) continue;
+                    if (AacMediaFoundation.GetUInt32(mt, AacMediaFoundation.MF_MT_AUDIO_NUM_CHANNELS) != channels) continue;
+                    if (AacMediaFoundation.GetGuid(mt, AacMediaFoundation.MF_MT_SUBTYPE) != AacMediaFoundation.MFAudioFormat_Float) continue;
+                    outType = mt;
+                    break;
+                }
+                if (outType == null) throw new InvalidOperationException("AAC 解码器没有 " + sampleRate + " Hz float32 输出类型");
+                mft.SetOutputType(0, outType, 0);
+                MFT_OUTPUT_STREAM_INFO outInfo;
+                mft.GetOutputStreamInfo(0, out outInfo);
+
+                transform = mft;
+                this.inputType = inType;
+                this.outputType = outType;
+                outputInfo = outInfo;
+                transform.ProcessMessage(MFT_MESSAGE_TYPE.MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, IntPtr.Zero);
+                transform.ProcessMessage(MFT_MESSAGE_TYPE.MFT_MESSAGE_NOTIFY_START_OF_STREAM, IntPtr.Zero);
+            }
+            catch (Exception)
+            {
+                AacMediaFoundation.Release(outType);
+                AacMediaFoundation.Release(inType);
+                AacMediaFoundation.Release(mft);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// 解一包 raw AAC。返回 float32 双声道 PCM（可能为空：解码器内部有启动延迟）。开头的 priming 采样会在这里丢掉。
+        /// </summary>
+        public byte[] Decode(byte[] data, int offset, int count)
+        {
+            if (disposed) throw new ObjectDisposedException("AacDecoder");
+            if (data == null || count <= 0) return null;
+            var inputSample = MediaFoundationApi.CreateSample();
+            var inputMemory = MediaFoundationApi.CreateMemoryBuffer(count);
+            try
+            {
+                IntPtr ptr; int maxLen, curLen;
+                inputMemory.Lock(out ptr, out maxLen, out curLen);
+                Marshal.Copy(data, offset, ptr, count);
+                inputMemory.Unlock();
+                inputMemory.SetCurrentLength(count);
+                inputSample.AddBuffer(inputMemory);
+                var duration = (long)AacCodec.SamplesPerFrame * 10000000L / sampleRate;
+                inputSample.SetSampleTime(packetIndex * duration);
+                inputSample.SetSampleDuration(duration);
+                packetIndex++;
+                transform.ProcessInput(0, inputSample, 0);
+            }
+            finally
+            {
+                AacMediaFoundation.Release(inputMemory);
+                AacMediaFoundation.Release(inputSample);
+            }
+
+            var decoded = new MemoryStream();
+            while (true)
+            {
+                var outSample = MediaFoundationApi.CreateSample();
+                var outMemory = MediaFoundationApi.CreateMemoryBuffer(Math.Max(outputInfo.cbSize, 65536));
+                outSample.AddBuffer(outMemory);
+                try
+                {
+                    var buffers = new MFT_OUTPUT_DATA_BUFFER[1];
+                    buffers[0].dwStreamID = 0;
+                    buffers[0].pSample = outSample;
+                    _MFT_PROCESS_OUTPUT_STATUS status;
+                    var hr = transform.ProcessOutput(_MFT_PROCESS_OUTPUT_FLAGS.None, 1, buffers, out status);
+                    if (hr == AacMediaFoundation.MF_E_TRANSFORM_NEED_MORE_INPUT) break;
+                    if (hr != 0) throw new COMException("AAC 解码器 ProcessOutput 失败", hr);
+                    if (buffers[0].pSample == null) break;
+                    IMFMediaBuffer contiguous;
+                    buffers[0].pSample.ConvertToContiguousBuffer(out contiguous);
+                    try
+                    {
+                        int len; contiguous.GetCurrentLength(out len);
+                        if (len > 0)
+                        {
+                            IntPtr ptr; int maxLen, curLen;
+                            contiguous.Lock(out ptr, out maxLen, out curLen);
+                            var bytes = new byte[len];
+                            Marshal.Copy(ptr, bytes, 0, len);
+                            contiguous.Unlock();
+                            decoded.Write(bytes, 0, len);
+                        }
+                    }
+                    finally
+                    {
+                        AacMediaFoundation.Release(contiguous);
+                    }
+                }
+                finally
+                {
+                    AacMediaFoundation.Release(outMemory);
+                    AacMediaFoundation.Release(outSample);
+                }
+            }
+
+            if (decoded.Length == 0) return null;
+            var pcm = decoded.ToArray();
+            var blockAlign = channels * 4;
+            var frames = pcm.Length / blockAlign;
+            var skipFrames = Math.Min(primingRemaining, frames);
+            primingRemaining -= skipFrames;
+            var skipBytes = skipFrames * blockAlign;
+            if (skipBytes == 0) return pcm;
+            if (skipBytes >= pcm.Length) return null;
+            var trimmed = new byte[pcm.Length - skipBytes];
+            Buffer.BlockCopy(pcm, skipBytes, trimmed, 0, trimmed.Length);
+            return trimmed;
+        }
+
+        public void Dispose()
+        {
+            if (disposed) return;
+            disposed = true;
+            try { transform.ProcessMessage(MFT_MESSAGE_TYPE.MFT_MESSAGE_NOTIFY_END_OF_STREAM, IntPtr.Zero); } catch (Exception) { }
+            try { transform.ProcessMessage(MFT_MESSAGE_TYPE.MFT_MESSAGE_NOTIFY_END_STREAMING, IntPtr.Zero); } catch (Exception) { }
+            AacMediaFoundation.Release(inputType);
+            AacMediaFoundation.Release(outputType);
+            AacMediaFoundation.Release(transform);
         }
     }
 }

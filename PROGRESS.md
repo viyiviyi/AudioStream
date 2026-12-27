@@ -91,6 +91,11 @@ dotnet build AudioStream\AudioStream.csproj
 | ├ 任务 1：实现无损 PCM 编解码器（`AudioCompression.cs`） | ✅ 完成 |
 | ├ 任务 2：接入传输链路并通过 `/Codec/1` 协商，旧客户端回退原样 PCM | ✅ 完成 |
 | └ 任务 3：探针验证、回归、打包与文档 | ✅ 完成（Debug / Release 2.2.0.0，dist 与 X 盘 SHA256 全同） |
+| **目标九**：放弃无损压缩，改用 AAC 并动态选择最高可用采样率 | ✅ 完成（2.3.0） |
+| ├ 任务 1：探明 Windows AAC 编解码能力与动态采样率规则 | ✅ 完成 |
+| ├ 任务 2：实现 AAC 编解码与动态协商，替换无损路径 | ✅ 完成 |
+| ├ 任务 3：探针、真实链路与回归验证 | ✅ 完成（产品探针 59 项全过；live 验证 AAC / 旧客户端 / 动态选率） |
+| └ 任务 4：打包与文档 | ✅ 完成（Release 2.3.0.0，dist 与 X 盘 12 个文件 SHA256 全同） |
 
 > 计划树是**按会话**存在的，会话一关就查不到了。上面这张表是它在收尾时刻的完整状态。
 
@@ -667,6 +672,91 @@ FLAC 只吃整数 PCM，要无损转整数反而绕远；而且每次采集回�
 
 **版本**：这一版抬到 **2.2.0**（`AssemblyInfo.cs` 与 csproj 的 `ApplicationVersion` 同步）；
 Release 构建后 `build.ps1 -Pack` 已把 10 个文件同步到 `dist` 与 `X:\softs\AudioStream`，逐文件 SHA256 全同，exe 文件版本 2.2.0.0。
+
+### 4.13 最新一轮：放弃无损压缩，网络音频改用 AAC + 动态采样率（2.3.0）
+
+用户原话：「不是必须无损。这个压缩比不如不做。压缩成9600采样的aac吧。」追问确认 9600 是 **96000 Hz** 的笔误、**保持双声道**；
+随后补充：「解码可能有很好的设备，采样高一些更好，但最终都aac编码是需要的，pcm太浪费带宽了。另外看能不能给动态采样率，比如不高过来源端（高了无意义）不高过播放端（高了也不能解码）最高支持的采样。优先选最高质量的。」
+
+**做法**：2.2.0 的自研无损编码整体替换掉，网络音频改送 **AAC-LC raw access unit（MPEG-4 AAC，payload type 0，不带 ADTS 头）**。
+实际编解码全部由 **Windows 自带的 Media Foundation MFT** 完成（Microsoft AAC Audio Encoder / Decoder MFT），
+只随包加入 NAudio.Core / NAudio.Wasapi 2.2.1（MIT，约 367 KB，仅提供 Media Foundation COM 互操作定义，没有自带编码器）。
+编码输入 PCM16 双声道，解码输出 IEEE float32 双声道；来源是 float32/int16/int24/int32、单/双声道都能转。
+每包加 20 字节帧头（版本、声道、profile level、采样率、目标码率、priming、折算回来源原始 PCM 的字节数），
+帧类型 `FrameKind.AudioAac = 5`；旧的 `AudioCompressed = 4` 保留编号但不再发送。
+
+**动态采样率规则**（`AacCodec.ChooseSampleRate`）：编码采样率取编码器支持集合中
+≤ min(**来源端实际采样率**, **播放端在 WASAPI 共享模式下可接受的最高采样率**, **编码器上限 96000 Hz**) 的最高档。
+播放端摸底在客户端 `NetAudioRedirector.ProbePlaybackMaxSampleRate`：对每个目标设备用 `IAudioClient.IsFormatSupported(Shared)` 问 float32 双声道是否接受，
+从高到低探测；多块目标设备取各自最高可接受值的最小值；探测不到或都不接受就返回 0——不声明 AAC，回退原样 PCM。
+没有可用档位（如来源 8000 Hz 低于编码器最低档 11025）时服务端也自动回退原样 PCM。
+
+**实测的 Windows AAC 编码器能力**（`tools\aac_probe.cs` 枚举 + 实跑）：立体声可用采样率只有
+{11025, 16000, 22050, 24000, 32000, 44100, 48000, 96000} Hz；各档最高输出 avgBps：
+11025→16000 bps，16000/22050/24000→32000 bps，**32000/44100/48000/96000→320000 bps**（即 320 kbps 档，优先最高质量就取该档）。
+96000 Hz 只提供 320 kbps 档（profile level 0x2B）。解码器要正常配置必须给 `MF_MT_USER_DATA`（HEAACWAVEINFO 12 字节 + AudioSpecificConfig 2 字节，
+如 44100 立体声 ASC=0x1210），否则 `SetInputType` 报 0xC00D36B4。官方文档写解码输出 >48 kHz 不支持，但本机 Windows 11 实测 **96000 Hz 解码正常**，输出 float32 双声道。
+
+**协商与兼容**：新客户端握手后发 `/Codec/AAC/1/<播放端最高可接受采样率>`；服务端拿到来源采集格式后按上述规则选区，
+在每条连接的首次音频回调里建编码器，之后只发 `AudioAac` 帧（编码器要先攒满 1024 采样帧，且首包要等喂到第 3 帧才出来，攒帧期间不发任何原始帧）。
+旧客户端不发这条 → 原样 `Audio` 帧；2.2.0 客户端发 `/Codec/1` → 服务端不再启用无损，也回原样 `Audio` 帧（2.2.0 客户端本来就能收）。
+新客户端连旧服务端：旧服务端忽略不认识的 `/Codec/AAC/...`，发来的原始帧按来源格式初始化播放。
+客户端改成**等第一帧音频到达再定播放格式**：收到 `AudioAac` 就按帧头采样率建 AAC 解码器与 float32 双声道播放链路；收到 `Audio` 才按来源格式建原链路；
+已进入 AAC 模式后再收到原始帧会被忽略，避免把来源采样率的 PCM 写进 AAC 采样率的缓冲。编码中途出错服务端直接结束连接，不混发原始 PCM。
+
+**产品探针实测**（`tools\aac_codec_probe.cs` 直接编译产品 `AudioCompression.cs`，Release 2.3.0.0 程序集，**59 项全过 0 失败**）：
+
+| 场景（来源 float32 双声道，1 秒，左 440Hz 0.30 / 右 880Hz 0.16） | 选定编码 | AAC payload / 线上（含 20B 帧头） | 占原始 PCM | 解码波形相关 |
+| --- | --- | --- | --- | --- |
+| 来源 44100，播放端上限 96000 | 44100 Hz / 320 kbps（profile 0x29） | 38,201 B（305.6 kbps）/ 39,021 B | 原始 2,822.4 kbps 的 **10.83% / 11.06%** | 左 1.0000、右 1.0000（440/880Hz 无串声道） |
+| 来源 48000，播放端上限 96000 | 48000 Hz / 320 kbps | 37,694 B（301.6 kbps）/ 38,574 B | 原始 3,072 kbps 的 **9.82% / 10.05%** | 左右均 1.0000 |
+| 来源 96000，播放端上限 96000 | 96000 Hz / 320 kbps（profile 0x2B） | 39,042 B（312.3 kbps）/ 40,862 B | 原始 6,144 kbps 的 **5.08% / 5.32%** | 左右均 1.0000 |
+| 来源 48000，播放端上限 44100 | **下采样到 44100 Hz** / 320 kbps | 38,207 B（305.7 kbps）/ 39,027 B | 原始 3,072 kbps 的 9.95% / 10.16% | 与 44100 参考正弦左右均 1.0000 |
+
+对比：2.2.0 无损在同类测试音上约 62%，现在 AAC **约 10.8%（44.1k 源）或 5.1%（96k 源）**，小 6~12 倍。
+采样率选择规则另有 10 项断言：来源44100/播放96000→44100（不高于来源）、96000/96000→96000、96000/44100→44100（不高于播放端）、
+48000/96000→48000、32000/96000→32000、16000/48000→16000、12000→11025（取不超过的最高支持档）、192000/192000→96000（编码器上限）、8000→0、播放端未声明→0。
+本机唯一输出设备「远程音频」mix=44100Hz/2ch，`tools\play_caps_probe.cs` 实测只有 44100 Hz float32 立体声共享模式返回 YES，其余档 no。
+
+**真实 TcpServer 链路实测**（`tools\aac_live_probe.exe`，本机默认输出设备「远程音频」loopback 44100Hz 来源，同时循环播放上面的双声道多音测试音；Release 2.3.0.0）：
+- 旧式不协商客户端（`raw`）：2.01 秒收到 **199 帧 Audio、0 帧 AudioAac、0 帧旧无损**，原始 PCM 705,600 B。
+- 2.2.0 旧客户端（发 `/Codec/1`，`legacy202`）：2.00 秒收到 **199 帧 Audio、0 帧 AudioAac、0 帧旧无损**，702,072 B。
+- 新客户端请求上限 96000（来源 44100，故动态选 **44100 Hz / 320 kbps**，profile 0x29）：3.01 秒收到 **123 帧 AudioAac、0 帧 Audio**，线上含帧头 116,811 B，实测 **310.7 kbps**，解码 float32 PCM 999,424 B，压缩比 **11.59%**。
+- 新客户端请求上限 32000：动态选 **32000 Hz / 320 kbps**（来源下采样），2.03 秒 61 帧 AudioAac、0 帧 Audio，线上 79,423 B，**313.0 kbps**，**11.53%**，解码 float32 PCM 491,520 B。
+- Debug 2.3.0.0 上同样验证：raw 196 帧 Audio、legacy202 196 帧 Audio；aac 请求 96000 → 44100Hz/320kbps 123 帧、线上 116,799 B（11.59%）；请求 32000 → 32000Hz/320kbps 92 帧、线上 119,701 B（11.52%）。
+
+**回归**（Debug 2.3.0.0，`-ExePath` 指到新构建；本机当前只有 1 块输出设备「远程音频」、无输入设备，很多依赖多设备/真声波的脚本环境不足）：
+- 全过：`verify-auth` 31 项、`verify-default-source` 9 项、`verify-devices` 14 项、`verify-multi-api` 31 项、`verify-multi-target` 17 项。
+- `verify-frames` 10/11：唯一失败仍是过期断言「报本机身份会被 `/Reject/self` 挡住」（2.0.5 起有意允许自连），与压缩无关；在播放测试音时原始 Audio 帧数、时长比 1.01、心跳污染、断开释放采集都通过。
+- `verify-handshake` 6/7：同一过期自连断言；`verify-shared-capture`、`verify-multi-output`、`verify-failover` 因本机只有 1 块输出设备/无输入设备无法继续（环境不足，不是断言回归）；`verify-reconnect` 卡在测试脚本的假对端本身没在监听（启动环境问题）。
+
+**没验证 / 已知限制**：
+- **编码延迟**：AAC 必须攒 1024 采样帧；探针实测首包要等喂到第 3 个输入帧才出来，流末尾仍有约 **3,140 帧（71.2 ms @44.1k）、3,968 帧（82.7 ms @48k）、3,840 帧（40.0 ms @96k）** 留在编码器内没有输出。也就是说 44.1k 源相对原样 PCM 会增加约 70 ms 的编码缓冲延迟（96k 源约 40 ms）；用户选了优先质量/省带宽，这个延迟代价本版接受，未做低延迟 AAC 优化。
+- **真实双机、长时间听感、真实 NetAudioRedirector 出声播放**未做：本机只有一块输出设备且没有输入设备，无法在不形成采播回环的前提下跑「服务端采集 → 客户端解码 → 真实声卡播放」；客户端读循环/解码/播放链路在 Debug/Release 构建通过，AAC 解码与实际波形在探针里验证。
+- `aac_live_probe` 的 `raw` 与 `legacy202` 收到的是 44100Hz/32bit float/双声道原始帧，说明协议兼容；Windows AAC 解码器实测支持 96000 Hz，但文档写 >48k 不支持，其他 Windows 版本/系统构建是否一致未验证。
+- 编码器只支持单/双声道来源；>2 声道或 8-bit 等来源会回退原样 PCM。AAC 是有损编码，听感（尤其中低码率档 11025~24000 Hz 只有 16/32 kbps）未做人耳评估；320 kbps 档在 44.1k/48k/96k 的波形相关与声道分离已用测试音验证。
+- 多目标播放设备探测取各自最高可接受值的**最小值**；共享模式 `IsFormatSupported` 只接受设备自身混音采样率，若多块目标设备混音率互不相同，仍可能与旧逻辑一样只有部分设备能打开，未做跨设备混音率适配。
+- Windows 编码器输出前约 448 采样是启动/前瞻段（解码开头为低电平淡入，之后按同索引与输入对齐）；**不要**再剪 448 帧——实测那样会把真正音频切掉一段导致相位错位，`AacCodec.PrimingSamples` 因此恒为 0。
+
+**版本**：**2.3.0**（`AssemblyInfo.cs` 与 csproj 的 `ApplicationVersion` 同步 2.2.0.0→2.3.0.0，并用 `-t:Rebuild` 避开等长替换导致构建跳过）；
+Release 构建 0 错误 0 警告，`build.ps1 -Pack` 同步 **12 个文件（2.8 MB，多了 NAudio.Core.dll、NAudio.Wasapi.dll）** 到 `dist` 与 `X:\softs\AudioStream`，逐文件 SHA256 全同，exe 文件版本 2.3.0.0。
+
+**AAC 这一轮改动的文件**：
+
+| 文件 | 改动 |
+| --- | --- |
+| `AudioStream\AudioServer\AudioCompression.cs` | **整体重写**：删除自研无损 PcmEncoder/PcmDecoder，新增 `AacCodec`、`AacFraming`、`AacStreamConfig`、`AacMediaFoundation`、`StereoPcmResampler`、`AacEncoder`、`AacDecoder` |
+| `AudioStream\AudioServer\AudioFraming.cs` | 新增 `FrameKind.AudioAac = 5`；`AudioCompressed = 4` 仅保留枚举值不再发送 |
+| `AudioStream\AudioServer\TcpServer.cs` | 处理 `/Codec/AAC/1/<播放端上限>`；旧 `/Codec/1` 不启用压缩；SendAudio 建 AAC 编码器并按帧头打包 AudioAac；OutgoingQueue 识别 AAC 帧并按帧头折算原始 PCM 字节；会话关闭/停止释放编码器 |
+| `AudioStream\AudioServer\NetAudioRedirector.cs` | 探测目标播放设备共享模式最高可接受采样率并声明；等首帧决定播放格式；AAC 解码写入按帧头采样率建的缓冲；旧式原始帧回退；Cleanup 释放解码器 |
+| `AudioStream\AudioStream.csproj` | 加 NAudio.Core / NAudio.Wasapi 2.2.1 引用（packages 下随仓库分发 DLL）；版本 2.3.0 |
+| `AudioStream\Properties\AssemblyInfo.cs` | 版本 2.2.0.0 → 2.3.0.0 |
+| `packages\NAudio.Core.2.2.1\lib\netstandard2.0\NAudio.Core.dll`、`packages\NAudio.Wasapi.2.2.1\lib\netstandard2.0\NAudio.Wasapi.dll` | **新增**：MIT 许可的 Media Foundation COM 互操作程序集（来自本机 NuGet 缓存） |
+| `tools\aac_probe.cs` | **新增（后重写）**：枚举 Windows AAC 编解码 MFT 支持类型并实跑 PCM→AAC→解码 |
+| `tools\play_caps_probe.cs` | **新增**：逐块输出设备用 WASAPI 共享模式查 float32 双声道可接受采样率 |
+| `tools\aac_codec_probe.cs` | **新增**：产品 AAC 编解码探针，59 项（动态选率 10 + 四组往返 49） |
+| `tools\aac_live_probe.cs` | **新增**：真实 TCP 服务端 live 验证（raw / legacy202 / aac 动态选率与解码统计） |
+| `tools\compress_probe.cs` | **删除**：对应已下线的自研无损压缩，留着无法编译 |
 
 ## 五、下一步
 

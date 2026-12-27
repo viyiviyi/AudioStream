@@ -31,6 +31,8 @@ namespace AudioStream.AudioServer
         private AudioBroadcastBuffer audioBuffer;
         private WaveFormat waveFormat;
         private int maxDelaySize = 0;
+        /// <summary>当前接收流的 AAC 解码器（只有对端发 AAC 帧时才有）。</summary>
+        private AacDecoder aacDecoder;
 
         /// <summary>
         /// 环形缓冲容量（毫秒）。它是能容纳多少抖动的上限，不是目标水位——
@@ -125,35 +127,21 @@ namespace AudioStream.AudioServer
                 frameReader = new FrameReader(readStream);
                 // 报上本机身份并核对对端：这一步会把「自己拉自己」挡在门外
                 Handshake();
-                // 声明本端支持无损压缩帧。旧版对端不认识这条命令会忽略它、继续发原始 PCM；
-                // 本端读循环按帧类型区分，两种都能收。
-                SendText("/Codec/1");
+                // AAC 协商：把本机目标播放设备在 WASAPI 共享模式下能接受的最高采样率报给对端。
+                // 对端据此选不超过来源/播放端/编码器上限的最高 AAC 采样率；旧版对端不认识这条命令会忽略它、
+                // 继续发原始 PCM，本端读循环按帧类型区分，两种都能收。探测不到就不声明，照旧走原始 PCM。
+                var playbackMaxRate = ProbePlaybackMaxSampleRate(targets);
+                if (playbackMaxRate > 0)
+                {
+                    SendText("/Codec/AAC/1/" + playbackMaxRate);
+                }
                 // 获取远程设备的音频编码
                 waveFormat = GetWaveFormatExtensible(sourceDeviceID, sourceDeviceName);
 
-                // 容量按毫秒算，写成 double 再取整：整除会截断，容量会偏小
-                maxDelaySize = Math.Max(waveFormat.BlockAlign * 8,
-                    (int)(waveFormat.BytesPerSecond / 1000.0 * BufferCapacityMs));
-                audioBuffer = new AudioBroadcastBuffer(maxDelaySize);
                 clientSocket.NoDelay = true; // 禁用Nagle算法，降低小包/控制包延迟
                 clientSocket.ReceiveBufferSize = 1024 * 1024;
                 clientSocket.SendBufferSize = 128 * 1024; // 发送缓冲足够，避免TCP背压
                 SendText("/Start"); // 告诉对端可以开始送音频了
-                // 一块来源喂本机的多块声卡：数据只拉这一条连接，分发在本地做
-                try
-                {
-                    group = new PlaybackGroup(audioBuffer, waveFormat, targets, _Volume,
-                        PlaybackTuning.CreateForNetwork(TargetBufferMs));
-                }
-                catch (Exception e)
-                {
-                    // 网络这一层是通的（连上了、握手过了、格式也拿到了），只是这块声卡开不出来。
-                    // 单独立个类型，好让主备策略换下一块设备再试，而不是把整条拉取判死。
-                    throw new PlaybackDeviceException(e.Message, e);
-                }
-                Console.WriteLine("WaveFormat: " + waveFormat.ToString());
-                // 走到这里才算是真的起来了：连上了、握手过了、播放设备也开出来了
-                isActive = true;
                 timer = new Timer((t) =>
                 {
                     var socket = clientSocket;
@@ -169,13 +157,20 @@ namespace AudioStream.AudioServer
                     }
                 }, null, 1000, 10 * 1000);
 
+                // 播放格式要等第一帧音频到了才能定：对端可能按协商结果发 AAC（采样率/码率由帧头带来），
+                // 也可能是旧式/回退的原样 PCM（格式就是刚拿到的来源格式）。两种都从同一个读循环进入播放。
+                Exception initError = null;
+                var initOk = false;
+                var initDone = new ManualResetEventSlim(false);
+                var readerForInit = frameReader;
+                var sourceFormat = waveFormat;
                 Task.Run(() =>
                 {
                     // 把这两个抓成局部变量：Cleanup 会把字段置空，循环里再去读字段就会撞上空引用
-                    var reader = frameReader;
-                    var playback = group;
-                    var buffer = audioBuffer;
-                    var decoder = new PcmDecoder();
+                    var reader = readerForInit;
+                    AudioBroadcastBuffer buffer = null;
+                    PlaybackGroup playback = null;
+                    AacDecoder decoder = null;
                     try
                     {
                         while (isRun)
@@ -191,32 +186,103 @@ namespace AudioStream.AudioServer
                                 continue;
                             }
                             if (count <= 0) continue;
+                            if (kind == FrameKind.AudioAac)
+                            {
+                                AacStreamConfig config;
+                                int payloadOffset, payloadCount;
+                                if (!AacFraming.TryParse(reader.Buffer, 0, count, out config, out payloadOffset, out payloadCount))
+                                {
+                                    continue;
+                                }
+                                if (playback == null)
+                                {
+                                    try
+                                    {
+                                        decoder = new AacDecoder(config.SampleRate, config.Channels, config.Bitrate, config.ProfileLevel, config.PrimingSamples);
+                                        aacDecoder = decoder;
+                                        var pcmFormat = new WaveFormatExtensible(config.SampleRate, 32, config.Channels, AudioSubTypes.IeeeFloat);
+                                        maxDelaySize = ComputeBufferSize(pcmFormat);
+                                        buffer = new AudioBroadcastBuffer(maxDelaySize);
+                                        audioBuffer = buffer;
+                                        playback = new PlaybackGroup(buffer, pcmFormat, targets, _Volume,
+                                            PlaybackTuning.CreateForNetwork(TargetBufferMs));
+                                        group = playback;
+                                        initOk = true;
+                                        isActive = true;
+                                        initDone.Set();
+                                    }
+                                    catch (Exception e)
+                                    {
+                                        // 网络这一层是通的（连上了、握手过了、格式也拿到了），只是这块声卡开不出来。
+                                        // 单独立个类型，好让主备策略换下一块设备再试，而不是把整条拉取判死。
+                                        throw new PlaybackDeviceException(e.Message, e);
+                                    }
+                                    Console.WriteLine("AAC: " + config.SampleRate + " Hz / " + config.Bitrate / 1000 + " kbps");
+                                }
+                                var pcm = decoder.Decode(reader.Buffer, payloadOffset, payloadCount);
+                                if (pcm != null && pcm.Length > 0)
+                                {
+                                    buffer.Write(pcm, 0, pcm.Length);
+                                    playback.Pump();
+                                }
+                                continue;
+                            }
                             if (kind == FrameKind.Audio)
                             {
-                                // 旧版对端或者压不动的块：原始 PCM 直接进缓冲
+                                // 已经按 AAC 配置了播放格式之后又收到原始 PCM，说明对端实现异常（正常发送端
+                                // 一旦启用 AAC 就不会混发原始帧）；不能把来源格式的 PCM 写进 AAC 采样率的缓冲。
+                                if (decoder != null) continue;
+                                if (playback == null)
+                                {
+                                    // 旧版对端或回退：原始 PCM 直接按来源格式进缓冲
+                                    maxDelaySize = ComputeBufferSize(sourceFormat);
+                                    buffer = new AudioBroadcastBuffer(maxDelaySize);
+                                    audioBuffer = buffer;
+                                    try
+                                    {
+                                        playback = new PlaybackGroup(buffer, sourceFormat, targets, _Volume,
+                                            PlaybackTuning.CreateForNetwork(TargetBufferMs));
+                                    }
+                                    catch (Exception e)
+                                    {
+                                        throw new PlaybackDeviceException(e.Message, e);
+                                    }
+                                    group = playback;
+                                    initOk = true;
+                                    isActive = true;
+                                    initDone.Set();
+                                }
                                 buffer.Write(reader.Buffer, 0, count);
-                            }
-                            else if (kind == FrameKind.AudioCompressed)
-                            {
-                                // 无损压缩帧：解回与采集端逐字节相同的 PCM，再走同一条播放路径
-                                int pcmLength;
-                                var pcm = decoder.Decode(reader.Buffer, 0, count, out pcmLength);
-                                if (pcmLength > 0) buffer.Write(pcm, 0, pcmLength);
+                                playback.Pump();
+                                continue;
                             }
                             else
                             {
                                 continue;
                             }
-                            // 各块声卡自己看游标里有没有东西可放，谁也不等谁
-                            playback.Pump();
                         }
                     }
-                    catch (Exception)
+                    catch (Exception ex)
                     {
-                        // 连接断了或流坏了。退出循环，让这一路不再是「正在播」，上层会安排重连。
+                        // 还没建起播放就出的错留给构造函数抛给上层；建起之后断流只让这一路不再是「正在播」。
+                        if (!initDone.IsSet) initError = ex;
+                        else Logger.Error("网络音频读循环出错：" + ex.Message, ex);
+                    }
+                    finally
+                    {
+                        initDone.Set();
                     }
                     isActive = false;
                 });
+                // 等第一帧把播放建起来（或报错），把建声卡失败照旧同步抛给上层的主备切换/重试逻辑。
+                initDone.Wait(3000);
+                if (initError != null)
+                {
+                    if (initError is PlaybackDeviceException) throw initError;
+                    throw new InvalidOperationException(initError.Message, initError);
+                }
+                isActive = initOk;
+                Console.WriteLine("WaveFormat: " + waveFormat.ToString());
             }
             catch (Exception ex)
             {
@@ -398,6 +464,59 @@ namespace AudioStream.AudioServer
             return frameReader.ReadText(count);
         }
 
+        /// <summary>环形缓冲容量（字节），按毫秒折算。写成 double 再取整，避免整除截断偏小。</summary>
+        private static int ComputeBufferSize(WaveFormat format)
+        {
+            return Math.Max(format.BlockAlign * 8,
+                (int)(format.BytesPerSecond / 1000.0 * BufferCapacityMs));
+        }
+
+        /// <summary>
+        /// 探测这一路所有目标播放设备在 WASAPI 共享模式下能接受的最高采样率。
+        /// 对每块设备按 AAC 支持档位从高到低用 float32 双声道问 IsFormatSupported，取各自最高可接受值；
+        /// 多块设备要喂同一路流，取其中最小值。任何一块探测不到或都不接受就返回 0（不声明 AAC，回退原样 PCM）。
+        /// </summary>
+        private static int ProbePlaybackMaxSampleRate(IList<PlaybackTargetSpec> targets)
+        {
+            if (targets == null || targets.Count == 0) return 0;
+            var lowestMax = int.MaxValue;
+            var counted = 0;
+            foreach (var target in targets)
+            {
+                if (target == null || target.Device == null) continue;
+                var deviceMax = 0;
+                try
+                {
+                    using (var client = AudioClient.FromMMDevice(target.Device))
+                    {
+                        foreach (var rate in AacCodec.SupportedSampleRates)
+                        {
+                            try
+                            {
+                                var candidate = new WaveFormatExtensible(rate, 32, 2, AudioSubTypes.IeeeFloat);
+                                if (client.IsFormatSupported(AudioClientShareMode.Shared, candidate))
+                                {
+                                    deviceMax = rate;
+                                    break;
+                                }
+                            }
+                            catch (Exception)
+                            {
+                            }
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                    deviceMax = 0;
+                }
+                if (deviceMax <= 0) return 0;
+                if (deviceMax < lowestMax) lowestMax = deviceMax;
+                counted++;
+            }
+            return counted > 0 ? lowestMax : 0;
+        }
+
         private WaveFormat GetWaveFormatExtensible(string sourceDeviceID = null, string sourceDeviceName = null)
         {
             SendText("/WaveFormat/" + (sourceDeviceID ?? "0") + "/" + (sourceDeviceName ?? "0"));
@@ -504,6 +623,13 @@ namespace AudioStream.AudioServer
             if (playback != null)
             {
                 try { playback.Dispose(); } catch (Exception) { }
+            }
+
+            var decoder = aacDecoder;
+            aacDecoder = null;
+            if (decoder != null)
+            {
+                try { decoder.Dispose(); } catch (Exception) { }
             }
 
             var buffer = audioBuffer;
