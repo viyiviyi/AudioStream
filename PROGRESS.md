@@ -108,6 +108,10 @@ dotnet build AudioStream\AudioStream.csproj
 | ├ 任务 1：模型、校验、持久化与运行时接通 | ✅ 完成（可空 NetworkBufferMs 贯穿请求/配置/视图；NetAudioRedirector 用任务覆盖或全局默认） |
 | ├ 任务 2：HTTP 接口与网页新建/编辑/列表显示 | ✅ 完成（verify-task-buffer 19 项、无头 Chrome 17 项全过） |
 | └ 任务 3：验证、打包与文档 | ✅ 完成（Release 2.5.0.0，dist 与 X 盘 10 个文件 SHA256 全同） |
+| **目标十三**：美化并统一管理网页的控件与表单布局 | ✅ 完成（2.6.0） |
+| ├ 任务 1：统一数值输入、复选框与表单操作区样式 | ✅ 完成（深色 number 输入、毫秒单位后缀、自定义复选框、底栏主按钮） |
+| ├ 任务 2：重排播放缓冲、新建接收、编辑面板布局并真实渲染核对 | ✅ 完成（无头 Chrome 截图 + 5 档窄屏无横向溢出） |
+| └ 任务 3：验证、打包与文档 | ✅ 完成（Release 2.6.0.0，dist 与 X 盘 10 个文件 SHA256 全同） |
 
 > 计划树是**按会话**存在的，会话一关就查不到了。上面这张表是它在收尾时刻的完整状态。
 
@@ -899,6 +903,43 @@ CABLE 的首个 0ms 是播放线程刚起来前的采样；它的事件驱动设
 | `tools\verify-task-buffer.ps1` | **新增**：19 项接口/持久化验证 |
 | `tools\_ui_task_buffer.js`、`tools\_ui_task_buffer_run.ps1` | **新增**：17 项无头 Chrome 真实点击验证与临时实例包装 |
 | `AudioStream\Properties\AssemblyInfo.cs`、`AudioStream\AudioStream.csproj` | 版本 2.5.0.0 |
+
+### 4.17 最新一轮：美化并统一管理网页界面（2.6.0）
+
+用户原话：「界面美化一下，这个又不整齐风格也没统一」。
+
+**先说看到的实际问题**（无头 Chrome 真实渲染截图 `tools\_layout_before_full.png`）：2.5.0 新加的四个缓冲数字输入框只命中了 `input[type="text"]` 的样式，全都是浏览器默认的白底原生控件；播放缓冲卡片两个输入框被拉成超宽白条、按钮挤在右边；新建接收的四个字段排成 3 列后第二行只剩一个白框、创建按钮孤零零挂在下一行；编辑面板五个字段全部各占一整行，又长又散。整体深色管理台的卡片、按钮、徽章本身是统一的，问题集中在表单控件和布局。
+
+**本轮做的改动**（只改 `AudioStream\web\index.html`，JS 行为与所有 DOM id 未动）：
+- `color-scheme: dark`；`input[type="number"]` 纳入与文本/下拉一致的深色输入框样式（同样的高度、圆角、边框、focus 光圈、placeholder 颜色），隐藏原生数字微调按钮，数字等宽。
+- 新增 `.input-affix` 输入框 + 右侧 `ms` 单位后缀，播放缓冲、新建接收、编辑面板的网络缓冲全部统一为这一种数值控件。
+- 复选框改成自定义深色样式（未选深底细边框、选中青蓝底深色勾），替换原生白方块。
+- 新增统一底栏 `.form-actions`（细分隔线 + 38px 按钮）：播放缓冲的「保存缓冲设置」、新建接收的「创建」、访问授权的「添加规则」、编辑面板的「保存/取消」都落在同一种操作区里。
+- 播放缓冲卡片改成 `.buffer-grid`：两项数值设置等宽并排（最大 320px），保存按钮靠右对齐；长说明放在带淡青蓝边框的 `.note` 提示条里；卡片描述缩短到一行。
+- 新建接收改成 `.task-grid` 四列：来源地址 / 音频来源 / 播放方式 / 网络缓冲 同排一行，播放设备仍占整行，创建按钮与说明进底栏；占位提示缩短为「当前默认 35ms」（仍包含默认值文本，旧测试断言不变）。
+- 编辑面板改成 `.edit-grid` 三列：音频来源、播放方式、网络缓冲同排，播放设备整行，操作区在底栏；`html { scroll-padding-top: 84px }` 避免滚动定位到面板时被吸顶栏挡住。
+- 窄屏规则补齐：≤900px 缓冲卡片两列、操作区换行，表单两列；≤640px 全部单列。
+
+**验证（最终 Release 2.6.0.0）**：
+- `tools\_check_page.js`：内联脚本语法通过、0 外链、70 个 id / 49 个 JS 取用全部存在、图标齐全，全部通过。
+- Debug / Release `-t:Rebuild` 均 0 错误 0 警告；`build.ps1 -Configuration Release -Pack` 同步 dist 与 `X:\softs\AudioStream`，各 10 个文件、逐文件 SHA256 全同，exe 版本 2.6.0.0，`web\index.html` 111625 字节三处一致。
+- 无头 Chrome 真实渲染（Release，合成两条任务：网络任务带 80ms 独立缓冲 + 本机任务）：`tools\_layout_shot_run.ps1` + `_layout_shot.js` 输出首屏、整页截图并核对控件：所有可见文本字号仍为 14/16 两档，页面无横向溢出；1100 / 900 / 768 / 640 / 480 五档宽度下 scrollWidth 均等于 clientWidth，无横向溢出。最终截图 `tools\_layout_release_fold.png`、`tools\_layout_release_full.png`（修改前对照 `tools\_layout_before_full.png`）。
+- 只读自检 `tools\_ui_new.js` 12 项全过（含编辑面板开合、字号、日志展开收起、控制台零报错）。
+- 真实点击 `tools\_ui_task_buffer_run.ps1` 17 项全过（新建/编辑缓冲框、回显、保存、非法值拦截、清空跟随默认、创建成功清空）。
+- 接口回归 `tools\verify-task-buffer.ps1` 19 项全过。
+
+**遗留**：仅一个固定 1366 宽的无头 Chrome 渲染与三档窄屏溢出检查，未做多浏览器（Firefox/Edge）兼容性测试；本轮未创建 GitHub Release。
+
+**版本**：**2.6.0**（`AssemblyInfo.cs` 与 csproj `ApplicationVersion` 同步 2.5.0.0→2.6.0.0，`-t:Rebuild`）。
+
+**目标十三改动的文件**：
+
+| 文件 | 改动 |
+|---|---|
+| `AudioStream\web\index.html` | 样式与结构统一（number 输入/单位后缀/复选框/底栏），缓冲卡片、新建接收、编辑面板重排，占位提示缩短 |
+| `AudioStream\Properties\AssemblyInfo.cs`、`AudioStream\AudioStream.csproj` | 版本 2.6.0.0 |
+| `tools\_layout_shot.js`、`tools\_layout_shot_run.ps1` | **新增**：开发期真实渲染截图 + 窄屏溢出检查工具（临时实例、测试后恢复配置） |
+| `tools\_layout_before_full.png`、`tools\_layout_release_fold.png`、`tools\_layout_release_full.png` | **新增**：修改前对照与 2.6.0 最终效果截图 |
 
 ## 五、下一步
 

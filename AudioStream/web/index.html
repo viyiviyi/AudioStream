@@ -15,6 +15,7 @@
            ============================================================ */
 
         :root {
+            color-scheme: dark;
             --bg: #070a0e;
             --bg-glow: #0d1620;
             --panel: #0f141b;
@@ -45,6 +46,7 @@
 
         html {
             -webkit-text-size-adjust: 100%;
+            scroll-padding-top: 84px;
         }
 
         body {
@@ -287,6 +289,27 @@
             padding-top: 12px;
         }
 
+        /* 统一的操作区：配置类表单的主按钮都落在同一条底栏上 */
+        .form-actions,
+        .edit-actions {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            flex-wrap: wrap;
+            margin-top: 18px;
+            padding-top: 16px;
+            border-top: 1px solid var(--line-soft);
+        }
+
+        .form-actions .btn,
+        .edit-actions .btn {
+            height: 38px;
+        }
+
+        .form-actions .hint {
+            line-height: 1.55;
+        }
+
         /* ---------------- 本机信息 ---------------- */
 
         .info-grid {
@@ -512,6 +535,7 @@
         }
 
         input[type="text"],
+        input[type="number"],
         select {
             width: 100%;
             height: 38px;
@@ -527,8 +551,41 @@
             transition: border-color .15s ease, box-shadow .15s ease, background .15s ease;
         }
 
-        input[type="text"]::placeholder {
+        input[type="number"] {
+            font-variant-numeric: tabular-nums;
+            -moz-appearance: textfield;
+        }
+
+        input[type="number"]::-webkit-outer-spin-button,
+        input[type="number"]::-webkit-inner-spin-button {
+            -webkit-appearance: none;
+            margin: 0;
+        }
+
+        input[type="text"]::placeholder,
+        input[type="number"]::placeholder {
             color: #4e5f72;
+            opacity: 1;
+        }
+
+        .input-affix {
+            position: relative;
+            display: flex;
+            align-items: center;
+            width: 100%;
+        }
+
+        .input-affix input {
+            padding-right: 46px;
+        }
+
+        .input-affix .unit {
+            position: absolute;
+            right: 12px;
+            color: var(--text-3);
+            font-size: 14px;
+            line-height: 1;
+            pointer-events: none;
         }
 
         select {
@@ -549,10 +606,60 @@
         }
 
         input[type="text"]:focus,
+        input[type="number"]:focus,
         select:focus {
             border-color: rgba(76, 194, 255, .55);
             box-shadow: 0 0 0 3px rgba(76, 194, 255, .14);
             background: #0b1118;
+        }
+
+        /* 播放缓冲卡片：两项数值设置并排，保存按钮靠右，说明放在下方提示条里 */
+        .buffer-grid {
+            display: grid;
+            grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+            gap: 16px;
+            align-items: end;
+        }
+
+        .buffer-grid .field {
+            max-width: 320px;
+            width: 100%;
+        }
+
+        .buffer-actions {
+            display: flex;
+            align-items: center;
+            justify-content: flex-end;
+        }
+
+        .buffer-actions .btn {
+            height: 38px;
+        }
+
+        .note {
+            margin-top: 16px;
+            padding: 11px 14px;
+            border-radius: var(--radius-sm);
+            border: 1px solid rgba(76, 194, 255, .14);
+            background: rgba(76, 194, 255, .045);
+            color: var(--text-2);
+            font-size: 14px;
+            line-height: 1.65;
+        }
+
+        /* 新建接收：来源三项加网络缓冲排成一行，避免这里空一格、那里空一列 */
+        .task-grid {
+            grid-template-columns: minmax(0, 1fr) minmax(0, 1.5fr) minmax(0, 1fr) minmax(0, 1.15fr);
+        }
+
+        .label-line.between {
+            justify-content: space-between;
+            align-items: center;
+        }
+
+        /* 编辑面板：三个短字段一行，播放设备另起一行 */
+        .edit-grid {
+            grid-template-columns: repeat(3, minmax(0, 1fr));
         }
 
         .check-list {
@@ -588,12 +695,43 @@
         }
 
         .check-item input[type="checkbox"] {
-            width: 16px;
-            height: 16px;
+            -webkit-appearance: none;
+            appearance: none;
+            width: 18px;
+            height: 18px;
             flex: none;
             margin: 0;
-            accent-color: var(--accent);
+            display: inline-grid;
+            place-content: center;
+            border-radius: 5px;
+            border: 1.5px solid #2c3b4c;
+            background: #0a0f15;
             cursor: pointer;
+            transition: background .12s ease, border-color .12s ease;
+        }
+
+        .check-item input[type="checkbox"]::before {
+            content: "";
+            width: 10px;
+            height: 10px;
+            background: var(--accent-ink);
+            clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+            transform: scale(0);
+            transition: transform .12s ease;
+        }
+
+        .check-item input[type="checkbox"]:checked {
+            background: var(--accent);
+            border-color: var(--accent);
+        }
+
+        .check-item input[type="checkbox"]:checked::before {
+            transform: scale(1);
+        }
+
+        .check-item input[type="checkbox"]:focus-visible {
+            outline: 2px solid rgba(76, 194, 255, .5);
+            outline-offset: 2px;
         }
 
         .check-item .name {
@@ -941,10 +1079,6 @@
         }
 
         .edit-actions {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            flex-wrap: wrap;
             margin-top: 14px;
         }
 
@@ -1105,6 +1239,15 @@
                 grid-template-columns: repeat(2, minmax(0, 1fr));
             }
 
+            .buffer-grid {
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+            }
+
+            .buffer-actions {
+                grid-column: 1 / -1;
+                justify-content: flex-start;
+            }
+
             .player-row {
                 grid-template-columns: minmax(0, 1fr) auto;
                 grid-template-areas:
@@ -1153,6 +1296,14 @@
             .info-grid,
             .form-grid {
                 grid-template-columns: minmax(0, 1fr);
+            }
+
+            .buffer-grid {
+                grid-template-columns: minmax(0, 1fr);
+            }
+
+            .buffer-grid .field {
+                max-width: none;
             }
 
             .conn span:last-child {
@@ -1325,19 +1476,25 @@
                     </svg>
                     <h2>播放缓冲</h2>
                 </div>
-                <p class="card-desc">本机流转不经过网络，只保留采集到播放的最小交接水位，由时钟对齐防止积压越来越多；网络接收另设抖动缓冲。</p>
+                <p class="card-desc">本机流转只保留最小交接水位；网络接收可全局默认，也可按任务单独设置。</p>
             </div>
             <div class="card-body">
-                <div class="form-grid">
+                <div class="buffer-grid">
                     <div class="field">
-                        <label for="buffer-local">本机流转缓冲（毫秒）</label>
-                        <input type="number" id="buffer-local" min="0" max="500" step="1" value="15">
+                        <label for="buffer-local">本机流转缓冲</label>
+                        <div class="input-affix">
+                            <input type="number" id="buffer-local" min="0" max="500" step="1" value="15">
+                            <span class="unit" aria-hidden="true">ms</span>
+                        </div>
                     </div>
                     <div class="field">
-                        <label for="buffer-network">网络接收缓冲（毫秒）</label>
-                        <input type="number" id="buffer-network" min="0" max="500" step="1" value="35">
+                        <label for="buffer-network">网络接收缓冲 <span class="sub">全局默认值</span></label>
+                        <div class="input-affix">
+                            <input type="number" id="buffer-network" min="0" max="500" step="1" value="35">
+                            <span class="unit" aria-hidden="true">ms</span>
+                        </div>
                     </div>
-                    <div class="field" style="align-self:end">
+                    <div class="buffer-actions">
                         <button id="buffer-save-btn" class="btn btn-primary">
                             <svg class="icon">
                                 <use href="#i-save" />
@@ -1345,8 +1502,8 @@
                         </button>
                     </div>
                 </div>
-                <p class="hint" style="margin:12px 0 0" id="buffer-hint">
-                    单位毫秒，范围 0~500：0 表示不额外预留（本机只做时钟对齐、网络只靠最短等待）。数值越小延迟越低，越容易欠载；这里的网络接收缓冲是全局默认值，每条接收任务可以在新建或编辑时单独填写自己的缓冲，留空即跟随这里。保存后正在运行的接收任务会自动重启一次。
+                <p class="note" id="buffer-hint">
+                    单位毫秒，范围 0~500。数值越小延迟越低，也越容易欠载：本机流转由时钟对齐防止积压；网络接收的这里只是全局默认值，单条任务可在新建或编辑时单独填写，留空即跟随这里。保存后运行中的接收任务会自动重启一次。
                 </p>
             </div>
         </section>
@@ -1381,7 +1538,7 @@
                 <p class="card-desc">音频来源可以是输出设备（采集正在播放的声音）或输入设备（采集麦克风等输入）。</p>
             </div>
             <div class="card-body">
-                <div class="form-grid">
+                <div class="form-grid task-grid">
                     <div class="field">
                         <label for="new-ip">来源地址</label>
                         <input type="text" id="new-ip" placeholder="对端 IP；留空表示使用本机设备">
@@ -1400,11 +1557,14 @@
                         </select>
                     </div>
                     <div class="field">
-                        <label for="new-buffer">网络缓冲（毫秒） <span class="sub">仅网络接收</span></label>
-                        <input type="number" id="new-buffer" min="0" max="500" step="1" placeholder="留空跟随全局默认">
+                        <label for="new-buffer">网络缓冲 <span class="sub">仅网络接收 · 留空跟随默认</span></label>
+                        <div class="input-affix">
+                            <input type="number" id="new-buffer" min="0" max="500" step="1" placeholder="当前默认 35ms">
+                            <span class="unit" aria-hidden="true">ms</span>
+                        </div>
                     </div>
                     <div class="field full">
-                        <div class="label-line" style="justify-content:space-between">
+                        <div class="label-line between">
                             <span>
                                 播放设备 <span class="sub">可多选。顺序备用时，列表越靠前优先级越高。输入设备不能作为播放设备。</span>
                             </span>
@@ -1421,13 +1581,14 @@
                         </div>
                         <div id="new-target-order" class="order-line"></div>
                     </div>
-                    <div class="field">
-                        <button id="add-player-btn" class="btn btn-primary">
-                            <svg class="icon">
-                                <use href="#i-plus" />
-                            </svg> 创建
-                        </button>
-                    </div>
+                </div>
+                <div class="form-actions">
+                    <button id="add-player-btn" class="btn btn-primary">
+                        <svg class="icon">
+                            <use href="#i-plus" />
+                        </svg> 创建
+                    </button>
+                    <span class="hint">创建后立即开始接收，可在上方「音频接收」里播放、编辑或删除。</span>
                 </div>
             </div>
         </section>
@@ -1506,13 +1667,13 @@
                             <option value="永不允许">永不允许</option>
                         </select>
                     </div>
-                    <div class="field">
-                        <button id="grant-add-btn" class="btn btn-primary">
-                            <svg class="icon">
-                                <use href="#i-plus" />
-                            </svg> 添加规则
-                        </button>
-                    </div>
+                </div>
+                <div class="form-actions">
+                    <button id="grant-add-btn" class="btn btn-primary">
+                        <svg class="icon">
+                            <use href="#i-plus" />
+                        </svg> 添加规则
+                    </button>
                 </div>
             </div>
         </section>
@@ -1730,7 +1891,7 @@
             if (newBufferInput) {
                 newBufferInput.min = res.Result.MinMs;
                 newBufferInput.max = res.Result.MaxMs;
-                newBufferInput.placeholder = '留空跟随全局默认（当前 ' + res.Result.NetworkBufferMs + 'ms）';
+                newBufferInput.placeholder = '当前默认 ' + res.Result.NetworkBufferMs + 'ms';
             }
         }
 
@@ -2382,21 +2543,24 @@
             const ip = (player.IP || '').trim();
             editPanel.innerHTML = '' +
                 '<h3>编辑接收：' + escapeHtml(ip || '本机') + '</h3>' +
-                '<div class="form-grid">' +
-                '  <div class="field" style="grid-column:1/-1">' +
+                '<div class="form-grid edit-grid">' +
+                '  <div class="field">' +
                 '    <label for="edit-source-device">音频来源</label>' +
                 '    <select id="edit-source-device"></select>' +
                 '  </div>' +
-                '  <div class="field" style="grid-column:1/-1">' +
+                '  <div class="field">' +
                 '    <label for="edit-policy">播放方式</label>' +
                 '    <select id="edit-policy">' +
                 '      <option value="All"' + (player.Policy === 'Failover' ? '' : ' selected') + '>全部设备同时播放</option>' +
                 '      <option value="Failover"' + (player.Policy === 'Failover' ? ' selected' : '') + '>顺序备用（使用第一个可用设备）</option>' +
                 '    </select>' +
                 '  </div>' +
-                '  <div class="field" style="grid-column:1/-1">' +
-                '    <label for="edit-buffer">网络缓冲（毫秒） <span class="sub">仅网络接收（来源地址非空）时生效；留空跟随全局默认（当前 ' + bufferDefaults.network + 'ms）</span></label>' +
-                '    <input type="number" id="edit-buffer" min="' + bufferDefaults.min + '" max="' + bufferDefaults.max + '" step="1" placeholder="留空跟随全局默认" value="' + (player.NetworkBufferMs == null ? '' : escapeHtml(String(player.NetworkBufferMs))) + '">' +
+                '  <div class="field">' +
+                '    <label for="edit-buffer">网络缓冲 <span class="sub">仅网络接收，留空跟随默认（' + bufferDefaults.network + 'ms）</span></label>' +
+                '    <div class="input-affix">' +
+                '      <input type="number" id="edit-buffer" min="' + bufferDefaults.min + '" max="' + bufferDefaults.max + '" step="1" placeholder="跟随默认 ' + bufferDefaults.network + 'ms" value="' + (player.NetworkBufferMs == null ? '' : escapeHtml(String(player.NetworkBufferMs))) + '">' +
+                '      <span class="unit" aria-hidden="true">ms</span>' +
+                '    </div>' +
                 '  </div>' +
                 '  <div class="field" style="grid-column:1/-1">' +
                 '    <label>播放设备</label>' +
