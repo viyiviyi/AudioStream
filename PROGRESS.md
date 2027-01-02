@@ -109,6 +109,10 @@ dotnet build AudioStream\AudioStream.csproj
 | ├ 任务 2：HTTP 接口与网页新建/编辑/列表显示 | ✅ 完成（verify-task-buffer 19 项、无头 Chrome 17 项全过） |
 | └ 任务 3：验证、打包与文档 | ✅ 完成（Release 2.5.0.0，dist 与 X 盘 10 个文件 SHA256 全同） |
 | **目标十三**：美化并统一管理网页的控件与表单布局 | ✅ 完成（2.6.0） |
+| **目标十四**：修复 PC 锁屏时播放出现杂音 | ✅ 完成（2.7.0；代码、真实输出设备合成源探针、接口回归通过；**物理锁屏听感待用户真机确认**） |
+| ├ 任务 1：定位锁屏时播放链路对定时器与线程调度的薄弱点并复现基线 | ✅ 完成（网络接收仍是 1ms 轮询；粗定时器下每秒只取数约 65 次，事件驱动约 98 次） |
+| ├ 任务 2：改造播放输出与实时线程/进程的抗锁屏节流能力 | ✅ 完成（网络也改事件驱动+起播预攒；采集线程 MMCSS；进程退出 EcoQoS/定时器收紧并持有 ExecutionRequired） |
+| └ 任务 3：真实设备回归、打包与文档 | ✅ 完成（Release 2.7.0.0，dist 与 X 盘 10 个文件 SHA256 全同） |
 | ├ 任务 1：统一数值输入、复选框与表单操作区样式 | ✅ 完成（深色 number 输入、毫秒单位后缀、自定义复选框、底栏主按钮） |
 | ├ 任务 2：重排播放缓冲、新建接收、编辑面板布局并真实渲染核对 | ✅ 完成（无头 Chrome 截图 + 5 档窄屏无横向溢出） |
 | └ 任务 3：验证、打包与文档 | ✅ 完成（Release 2.6.0.0，dist 与 X 盘 10 个文件 SHA256 全同） |
@@ -941,6 +945,64 @@ CABLE 的首个 0ms 是播放线程刚起来前的采样；它的事件驱动设
 | `tools\_layout_shot.js`、`tools\_layout_shot_run.ps1` | **新增**：开发期真实渲染截图 + 窄屏溢出检查工具（临时实例、测试后恢复配置） |
 | `tools\_layout_before_full.png`、`tools\_layout_release_fold.png`、`tools\_layout_release_full.png` | **新增**：修改前对照与 2.6.0 最终效果截图 |
 
+### 4.18 最新一轮：PC 锁屏时播放出现杂音（2.7.0）
+
+**用户原话**：「有个问题，pc端在电脑锁屏的情况下播放会出现杂音。电脑是没有开休眠功能的。」
+
+**先说结论与边界**：这一轮**没有在物理锁屏的机器上复现或试听**（桌面锁屏需要用户密码解锁，不能用自动化锁掉用户的会话；本次会话也没有可用的实体声卡/麦克风，MMDevice 只枚举到一块「远程音频」输出）。下面是根据代码、Windows 11 后台节流机制与真实输出设备探针得到的修复，**最终是否已消除锁屏杂音，要请用户锁屏试听确认**。
+
+**查到三个锁屏敏感点**：
+
+1. **网络接收还在靠 1ms 轮询喂声卡**。`PlaybackTuning.CreateForNetwork` 沿用默认 `EventDrivenOutput=false`，`PlaybackGroup.Add` 里 `new WasapiOut(false, Shared, 10)`；CSCore 1.2.1.2 在这种模式下是 `WaitAny(超时 latency/8=1ms)` 醒来查填充量，并且 `BroadcastReaderSource.Read` 里还有 `UnderrunWaitMs=15` 的 `Thread.Sleep(1)` 循环。2.4.1 只把**本机流转**改成事件驱动，网络侧为了保留已验证的抖动容忍度没动。前台时它已依赖 1ms 定时器；锁屏后进程不算前台，Windows 11 会收紧后台进程的定时器分辨率并可能启用 EcoQoS，轮询睡过头时声卡缓冲直接断粮——这次的杂音最可能来自这里。
+2. **采集线程没有进入 MMCSS**。CSCore 只给 `WasapiOut` 的播放线程调 `AvSetMmThreadCharacteristics("Pro Audio")`；`WasapiCapture` 的采集线程只设了 `AboveNormal`。锁屏后若系统把普通后台线程降档，环回/麦克风采集回调迟到或漏批，下游无法补回。
+3. **进程没有任何防节流声明**。Windows 11 支持 `SetProcessInformation(ProcessPowerThrottling)` 退出执行速度节流、并申请「进程不在前台也不改变定时器分辨率」；现代待机（S0）下普通桌面进程还可能被挂起。本程序原先一个都没设。
+
+**改了什么**：
+
+- **`PlaybackTuning.CreateForNetwork`**：`EventDrivenOutput=true`、`UnderrunWaitMs=0`（事件回调里绝不能再 Sleep）；网络起播/重连前一次性预攒 `OutputStartPrefillMs=120ms`（目标为 0 也预攒；仅起播这一下，稳态水位仍是任务/全局配置的 35ms 等值）。`StartImmediately` 现在只决定本机流转目标为 0 时是否跳过预攒。旧的轮询分支保留给对照探针，产品两条链路都走事件驱动。
+- **`NetAudioRedirector.BufferCapacityMs` 120→240ms**：给 120ms 起播预攒留出余量，否则起播瞬间新到的数据会覆盖尚未读走的预攒，表现为丢旧数据。
+- **`WasapiCaptureTuning.EnterRealtimeCapture`**：在两处采集回调（本地 `LocalAudioRedirector.OnDataAvailable`、网络 `TcpAudioServer.Data_Available`）首次进入时对当前采集线程调 `AvSetMmThreadCharacteristics("Audio")`，每线程只试一次，失败只记日志、继续普通采集。
+- **新增 `ProcessPowerTuning`**：`Program.Main` 启动时调 `Apply()`。`SetProcessInformation(ProcessPowerThrottling)` 把控制掩码设为 `EXECUTION_SPEED(0x1) | IGNORE_TIMER_RESOLUTION(0x4)`、状态掩码 0（两项都不节流）；旧系统不支持定时器位时回退只关执行速度节流。随后 `PowerCreateRequest` + `PowerSetRequest(ExecutionRequired)` 持有一条电源请求，说明「正在播放音频，别在锁屏现代待机里挂起我」。**不申请 DisplayRequired、不改任何电源计划/睡眠设置**，只针对本进程。
+- 版本 2.6.0→2.7.0，`readme.md` 补锁屏说明。网页、HTTP 接口、播放数据格式、协议全未改，两端不需同时升级。
+
+**验证（最终 Release 2.7.0.0）**：
+
+- Debug / Release `-t:Rebuild` 均 0 错误 0 警告；`build.ps1 -Configuration Release -Pack` 后 dist 与 X 盘各 10 个文件 SHA256 全同，exe 文件版本 2.7.0.0，网页三处一致（本轮未改网页）。
+- **节流设置读回**（`tools\_lock_probe.cs` 编译到 `bin\Debug\_lock_probe.exe`，反射调用产品实际方法）：设置前 `GetProcessInformation` 为 control=0x0/state=0x0；`Apply()` 后 control=0x5/state=0x0，`ExecutionSpeedOptedOut=True`、`TimerResolutionProtected=True`、`ExecutionRequired power request held=True`；采集线程调用 `EnterRealtimeCapture()` 后 `IsCurrentThreadRegistered=True`。Debug 与 Release dist 均 `LOCK_PROBE_PASS`。（`powercfg /requests` 需管理员，本次无法用它旁证，以 API 返回值为准。）
+- **真实输出设备合成源探针**（新增 `tools\_playback_probe.cs`）：本会话只有「远程音频」一块输出、没有输入，故不走应用的端到端拉流，而是直接加载产品程序集，用真实的 `AudioBroadcastBuffer + PlaybackGroup + WasapiOut` 向该输出设备按 10ms 写 48kHz/float32/双声道静音 PCM，音量 0。探针自己用 CPU 自旋保证供数节奏、**刻意不调用 `timeBeginPeriod`**（进程定时器保持系统默认粗粒度，模拟锁屏后后台进程失去高精定时器的条件）。在稳态末尾读取产品自己的 `PlaybackQuality`，结果：
+
+  | 调参 | 取数频率（读次数/秒） | 欠载 | 丢旧数据 | 说明 |
+  |---|---|---|---|---|
+  | 旧网络轮询调参（eventSync=false, wait15ms） | **64.2~65.3** | 0 | 0 | 本机每约15.6ms才醒一档，靠 Read 里阻塞等待勉强供上；水位/重采样出现 24250~30000ppm 的大幅修正 |
+  | 新网络调参（事件驱动, wait0） | **98.3~99.5** | 0 | 0 | 与声卡周期同步，Debug 3 轮 + Release 2 轮共 5 轮均无欠载、无溢出 |
+  | 本机调参（事件驱动, wait0） | **98.0~99.9** | 0 | 0 | 回归正常 |
+
+  对照：用同一探针加载打包前的 2.6.0 `dist\AudioStream.exe`，其 `CreateForNetwork` 得到 eventDriven=False、wait=15、每秒只取数65.6次；2.7.0 的 network 档为 eventDriven=True、wait=0、每秒98~100次。这直接证实旧网络链路依赖轮询定时器、新链路不依赖。
+- **接口/持久化回归**（最终 Release dist）：`tools\verify-task-buffer.ps1` **19/19**、`tools\verify-multi-api.ps1` **31/31** 全过；`tools\_local_sim_probe.cs` 编译运行目标15ms（±12000ppm、read10/16ms等4组）模拟欠载/溢出均为0。测试脚本均已恢复原 `players.json`/`settings.json`。
+
+**没验证/遗留**：
+
+- **没有物理锁屏实测听感**，也没有双机/手机作来源的真实网络链路；本环境无声卡输入、只有远程音频输出，不能用 `_net_probe.ps1`/`_tune_probe.ps1` 做端到端取样。合成源探针证明的是输出取数机制与系统节流开关已生效，不等于锁屏时所有硬件/驱动层面的卡顿都消失。
+- 若用户机器是 Realtek/虚拟声卡等真实设备，锁屏测试时请看「我拉的」那一行的质量计数：**欠载/SilenceMs 一直涨**说明还有供数断档；**丢旧数据**说明起播预攒或调度仍有卡顿；计数不涨但有杂音则要怀疑驱动/虚拟声卡在锁屏下的节能行为。
+- 事件驱动网络侧取消了旧 Read 内最多15ms的阻塞等待；默认35ms网络缓冲与可按任务调大的缓冲负责吸收网络抖动，极差网络下若欠载可把该任务缓冲调大。
+- 本轮未创建 GitHub Release、未推送远端。
+
+**版本**：**2.7.0**（`AssemblyInfo.cs` 2.6.0.0→2.7.0.0，csproj `ApplicationVersion` 2.6.0.%2a→2.7.0.%2a，`-t:Rebuild`）。
+
+**目标十四改动的文件**：
+
+| 文件 | 改动 |
+|---|---|
+| `AudioStream\AudioServer\PlaybackGroup.cs` | 网络调参改事件驱动、回调不等待；统一事件驱动起播预攒120ms |
+| `AudioStream\AudioServer\NetAudioRedirector.cs` | 网络环形缓冲下限120→240ms，容纳起播预攒 |
+| `AudioStream\AudioServer\WasapiCaptureTuning.cs` | 新增采集线程 MMCSS 登记 `EnterRealtimeCapture` |
+| `AudioStream\AudioServer\LocalAudioRedirector.cs`、`TcpAudioServer.cs` | 两处采集回调首次进入时登记 MMCSS |
+| `AudioStream\AudioServer\ProcessPowerTuning.cs` | **新增**：退出 EcoQoS/非前台定时器收紧，持有 ExecutionRequired 电源请求 |
+| `AudioStream\Program.cs` | 启动时调用 `ProcessPowerTuning.Apply()` |
+| `AudioStream\AudioStream.csproj`、`AudioStream\Properties\AssemblyInfo.cs` | 加入新源文件；版本 2.7.0.0 |
+| `readme.md` | 补锁屏继续播放说明 |
+| `tools\_lock_probe.cs`、`tools\_playback_probe.cs` | **新增**：开发期调度/节流开关探针与真实输出合成源音质探针 |
+
 ## 五、下一步
 
 1. **先在两台机器上同时换成新版本**：来源端现在可以选「系统默认输出设备」/「系统默认输入设备」。
@@ -951,6 +1013,7 @@ CABLE 的首个 0ms 是播放线程刚起来前的采样；它的事件驱动设
    别写 13px 之类的值；表单控件记得 `font-size: inherit`（它们默认不继承）。
 4. **若仍有杂音**：先看「我拉的」那一行的音质行（欠载 / 丢旧数据 / 时钟跟随），
    再看「谁在拉我」的「链路」列（本机发出去时有没有丢）——这两个数字能把「本机丢的」和「路上/对端丢的」分开。
+   2.7.0 已针对锁屏做了事件驱动、采集 MMCSS、进程防节流；若锁屏仍响，请记录锁屏前后的欠载/丢旧数据/时钟跟随数值与目标设备类型（实体声卡还是虚拟声卡）。
 5. **若对端报「设备打不开」**：原因现在会直接显示在对端界面上（如「这块设备正被别的程序独占使用」），
    按那句话去关掉占用它的程序，或者改选一块具体设备。
 6. **延迟想再压低**：缓冲时间已经可以配置——网页「播放缓冲」卡片或 `settings.json` 分别改本机流转与全局网络接收毫秒数（0~500，保存后自动重启运行中的接收）。本机默认 15ms 是采集/播放 10ms 批次的最小安全余量，再往下压（尤其 0~10ms）要靠真实设备实测看欠载；网络默认 35ms，内网稳时往下调并观察欠载/丢旧数据。**不同来源网络环境不同**时，在新建接收或编辑该任务时单独填「网络缓冲（毫秒）」，留空跟随全局默认；该值随任务保存，重启程序仍生效，改全局默认不会改掉已独立设置的任务。采集/输出共享模式的 10ms 引擎周期下限仍在，真要 2~3ms 只能把 IAudioClient3 调通（见 4.10）。

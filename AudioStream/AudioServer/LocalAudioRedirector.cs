@@ -126,6 +126,8 @@ namespace AudioStream
         {
             try
             {
+                // 首次进入时把这条 WASAPI 采集线程登记进 MMCSS，锁屏后仍按音频线程调度
+                WasapiCaptureTuning.EnterRealtimeCapture();
                 buffer.Write(e.Data, 0, e.ByteCount);
                 group.Pump();
             }

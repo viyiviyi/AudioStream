@@ -28,7 +28,7 @@
     <PublisherName>yiyiooo</PublisherName>
     <OpenBrowserOnPublish>false</OpenBrowserOnPublish>
     <ApplicationRevision>37</ApplicationRevision>
-    <ApplicationVersion>2.6.0.%2a</ApplicationVersion>
+    <ApplicationVersion>2.7.0.%2a</ApplicationVersion>
     <UseApplicationTrust>false</UseApplicationTrust>
     <PublishWizardCompleted>true</PublishWizardCompleted>
     <BootstrapperEnabled>true</BootstrapperEnabled>
@@ -125,6 +125,7 @@
     <Compile Include="AudioServer\Player.cs" />
     <Compile Include="AudioServer\HttpServer.cs" />
     <Compile Include="AudioServer\PlaybackGroup.cs" />
+    <Compile Include="AudioServer\ProcessPowerTuning.cs" />
     <Compile Include="AudioServer\PlayerControl.cs" />
     <Compile Include="AudioServer\PlaybackSettings.cs" />
     <Compile Include="AudioServer\TcpAudioServer.cs" />

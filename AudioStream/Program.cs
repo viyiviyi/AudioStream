@@ -1,4 +1,5 @@
-﻿using AudioStream.Properties;
+using AudioStream.Properties;
+using AudioStream.AudioServer;
 using Common;
 using Common.Helper;
 using System;
@@ -27,6 +28,8 @@ namespace AudioStream
             //Thread.Sleep(30 * 1000);
             Environment.CurrentDirectory = Path.GetDirectoryName(Application.ExecutablePath);
             Console.WriteLine(Environment.CurrentDirectory);
+            // 锁屏后不再是前台进程：提前退出执行速度节流与定时器分辨率收紧，别让放音在后台被降档
+            ProcessPowerTuning.Apply();
             #region 保持只有一个进程
             Mutex instance = new Mutex(true, "AudioStream", out bool createdNew);
             if (!createdNew)

@@ -45,23 +45,27 @@ namespace AudioStream.AudioServer
         public int TargetBufferMs = 30;
 
         /// <summary>
-        /// 本机流转的起播方式：不等网络版的目标水位一半，而是先一次性预攒一小段把事件驱动输出喂起来，
-        /// 起播后稳态水位只由 TargetBufferMs（最小交接量）决定。
+        /// 本机流转的起播方式：目标水位为 0 时连一次性预攒也省掉，立即起播。
+        /// 网络侧保持 false：即使目标水位为 0 也按 <see cref="OutputStartPrefillMs"/> 预攒，避免事件驱动首次启动就欠载。
         /// </summary>
         public bool StartImmediately = false;
 
         /// <summary>
-        /// 播放侧是否用 WASAPI 事件驱动回调。只在本机流转打开：CSCore 默认的轮询 Sleep
-        /// 会被 15.6ms 系统节拍量化，实测欠供约 4%，水位和重采样永远追不回来。
-        /// 网络侧保持原有行为不动，避免改变已验证的抖动容忍度。
+        /// 播放侧是否用 WASAPI 事件驱动回调。本机流转与网络接收都打开。
+        ///
+        /// CSCore 默认的轮询是 WaitAny(1ms) 醒来查一次声卡填充量，实测会被 15.6ms 系统节拍量化，
+        /// 供数少 3~4%；锁屏后进程不再算前台，Windows 会收紧后台进程的定时器分辨率与调度，
+        /// 轮询睡过头时声卡缓冲直接断粮，而我们的 Read 计数甚至看不到这次欠载。
+        /// 事件驱动由声卡引擎在需要数据时主动唤醒回调线程，不依赖 Sleep 精度；
+        /// 回调线程还会由 CSCore 登记进 MMCSS 的 Pro Audio 类别，锁屏时仍按实时音频线程调度。
         /// </summary>
         public bool EventDrivenOutput = false;
 
         /// <summary>
-        /// 缓冲空时先等这么久再补帧。抖动造成的极短空档靠等就能过去，不必立刻出重复帧。
-        /// 曾经试过压到 4ms（理由是这个等待在声卡回调路径上，睡太久声卡会空），
-        /// 实测反而更糟：145 次欠载、2.2 秒重复帧、漂移补偿被打到 2.5% 的上限。
-        /// 说明能等到的短空档本来就该等——立刻补帧只是把一个更小的空档换成一个更大的重复段。
+        /// 缓冲空时先等这么久再补帧。只有旧的轮询输出能用（在自己的播放线程上阻塞）；
+        /// 事件驱动回调绝不能 Sleep，必须为 0，否则卡住的是声卡催数据的那个线程。
+        /// 历史实测：轮询线程里压到 4ms 反而更糟（145 次欠载、2.2 秒重复帧），
+        /// 所以网络侧原本保留 15ms 等待；改成事件驱动后由 35ms 抖动缓冲吸收网络抖动，不再在回调里等。
         /// </summary>
         public int UnderrunWaitMs = 15;
 
@@ -114,17 +118,30 @@ namespace AudioStream.AudioServer
         /// <summary>单次修正最多动这一次读请求的多大比例。限住它，跳变才听不出来。</summary>
         public double DriftMaxRatio = 0.06;
 
+        /// <summary>
+        /// 事件驱动输出的首次启动要一次性灌满约 100ms 的声卡缓冲。启动前先预攒这么久，
+        /// 只影响起播/重连那一下，稳态水位仍由 TargetBufferMs 决定。
+        /// </summary>
+        public const int OutputStartPrefillMs = 120;
+
         /// <summary>本机流转用一套默认值：不经过网络，不需要给网络抖动留余量。</summary>
         public static PlaybackTuning CreateDefault()
         {
             return new PlaybackTuning();
         }
 
-        /// <summary>网络拉取用的一套：抖动缓冲目标按对方网络给的水位走。</summary>
+        /// <summary>
+        /// 网络拉取用的一套：抖动缓冲目标按对方网络给的水位走。
+        /// 播放也走事件驱动、回调里不等待：旧实现让网络侧保留 WaitAny(1ms)+Sleep(1) 轮询，
+        /// 前提是进程在前台、系统给 1ms 定时器；锁屏后这个前提不成立，缓冲被抽干就出杂音。
+        /// </summary>
         public static PlaybackTuning CreateForNetwork(int targetBufferMs)
         {
             var tuning = new PlaybackTuning();
             if (targetBufferMs >= 0) tuning.TargetBufferMs = targetBufferMs;
+            tuning.EventDrivenOutput = true;
+            // 网络抖动由 TargetBufferMs（默认 35ms）的缓冲吸收；声卡回调线程里不能睡。
+            tuning.UnderrunWaitMs = 0;
             return tuning;
         }
 
@@ -224,8 +241,6 @@ namespace AudioStream.AudioServer
         /// <summary>起播门槛的宽限期：这么久还没攒够门槛也先播起来（只要有数据）。</summary>
         private const int StartGraceMs = 800;
 
-        /// <summary>本机流转一次性起播预攒的下限（毫秒）：喂满事件驱动输出的首个设备缓冲，稳态水位另算。</summary>
-        private const int LocalStartPrefillMs = 120;
         private readonly PlaybackTuning tuning;
         private float volume = 1;
         private volatile bool disposed;
@@ -485,19 +500,26 @@ namespace AudioStream.AudioServer
                 var reader = buffer.CreateReader();
                 var source = new BroadcastReaderSource(reader, format, tuning, output.Stats);
                 output.Reader = reader;
-                // 网络：攒到目标水位的一半再起播，小了开头欠载、大了起播拖沓。
-                // 本机：事件驱动输出第一次启动会一次性吃掉约 100ms 把设备缓冲灌满（实测 Realtek/虚拟声卡
-                // 都需要，CABLE 不需要但多等无害），预攒不够这段就在起步瞬间欠载。
-                // 所以起播前一次性预攒至少 120ms；这只是一次性的起播门槛，不是稳态水位——
-                // 起播后重采样时钟对齐会把水位收到 TargetBufferMs（默认 15ms）。目标设 0 则不等、立即起播。
-                output.StartThresholdBytes = tuning.StartImmediately
-                    ? (tuning.TargetBufferMs > 0
-                        ? Math.Max(format.BlockAlign, (long)(format.BytesPerSecond / 1000.0 * Math.Max(tuning.TargetBufferMs, LocalStartPrefillMs)))
-                        : format.BlockAlign)
-                    : Math.Max(format.BlockAlign,
+                // 事件驱动输出第一次启动会一次性吃掉约 100ms 把设备缓冲灌满（实测 Realtek/虚拟声卡都需要，
+                // CABLE 不需要但多等无害），预攒不够这段就在起步瞬间欠载。所以起播前一次性预攒至少
+                // OutputStartPrefillMs；这只是一次性的起播门槛，不是稳态水位——起播后重采样时钟对齐
+                // 会把水位收到 TargetBufferMs（本机默认 15ms，网络默认 35ms）。本机目标设 0 则不等、立即起播。
+                // 旧的轮询输出（EventDrivenOutput=false）仍按网络老口径攒目标水位的一半，留作对照。
+                if (tuning.EventDrivenOutput)
+                {
+                    var immediate = tuning.StartImmediately && tuning.TargetBufferMs <= 0;
+                    output.StartThresholdBytes = immediate
+                        ? format.BlockAlign
+                        : Math.Max(format.BlockAlign,
+                            (long)(format.BytesPerSecond / 1000.0 * Math.Max(tuning.TargetBufferMs, PlaybackTuning.OutputStartPrefillMs)));
+                }
+                else
+                {
+                    output.StartThresholdBytes = Math.Max(format.BlockAlign,
                         (long)(format.BytesPerSecond / 1000.0 * tuning.TargetBufferMs / 2));
+                }
                 output.CreatedAt = Environment.TickCount;
-                // 本机流转用事件驱动播放；网络侧沿用原来的轮询行为（EventDrivenOutput=false）。
+                // 两条链路都用事件驱动播放：锁屏后后台进程的定时器不再可靠，不能靠 1ms 轮询喂声卡。
                 output.Output = new WasapiOut(tuning.EventDrivenOutput, AudioClientShareMode.Shared, tuning.OutputLatencyMs);
                 output.Output.Device = target.Device;
                 output.Output.Latency = tuning.OutputLatencyMs;

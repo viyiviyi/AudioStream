@@ -35,8 +35,10 @@ namespace AudioStream.AudioServer
         /// <summary>
         /// 环形缓冲容量的下限（毫秒）。它是能容纳多少抖动的上限，不是目标水位——
         /// 目标水位来自 <see cref="PlaybackSettings.NetworkBufferMs"/>，两者不是一回事；配置更大时容量取两倍目标水位。
+        /// 下限取 240ms：事件驱动起播前要先攒约 120ms 喂满设备缓冲，容量必须比这份预攒宽出一大截，
+        /// 否则起播瞬间新到的数据会把尚未读取的预攒覆盖掉。
         /// </summary>
-        private const int BufferCapacityMs = 120;
+        private const int BufferCapacityMs = 240;
 
         private Timer timer;
         private float _Volume = 1;

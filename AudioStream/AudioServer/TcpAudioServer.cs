@@ -17,6 +17,8 @@ namespace AudioStream
         private bool started;
         private void Data_Available(object s, DataAvailableEventArgs e)
         {
+            // 首次进入时把这条 WASAPI 采集线程登记进 MMCSS，锁屏后仍按音频线程调度
+            WasapiCaptureTuning.EnterRealtimeCapture();
             sendAudio?.Invoke(e.Data, e.ByteCount);
         }
         public TcpAudioServer(MMDevice sourceDevice, Action<byte[], int> sendAudio)
